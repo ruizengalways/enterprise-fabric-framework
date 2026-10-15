@@ -1,28 +1,41 @@
-"""Distributed reconciliation with bounded evidence."""
+"""Reconciliation contracts, implementations, and supported rule references."""
 
 from .evaluation import (
-	CompositeReconciliationEvaluator,
-	ReconciliationEvaluator,
-	ReconciliationEvidence,
-	ReconciliationFailureAction,
-	ReconciliationResult,
-	ReconciliationRule,
-	ReconciliationRuleResult,
-	RowCountReconciliationEvaluator,
-	RowCountReconciliationRule,
+    CompositeReconciliationEvaluator,
+    ReconciliationEvaluator,
+    ReconciliationRule,
+    RowCountReconciliationRule,
 )
-from .status import ReconciliationSeverity, ReconciliationStatus
+from .evidence import (
+    ReconciliationEvidence,
+    ReconciliationResult,
+    ReconciliationRuleResult,
+    ReconciliationStatus,
+)
+from .reconciliation_evaluator_resolver import (
+    SUPPORTED_RECONCILIATION_RULE_REFS,
+    DefaultReconciliationEvaluatorResolver,
+    ReconciliationEvaluatorResolver,
+)
+from .rules import (
+    FrozenReconciliationRule,
+    ReconciliationFailureAction,
+    ReconciliationSeverity,
+)
 
 __all__ = [
-	"CompositeReconciliationEvaluator",
-	"ReconciliationEvaluator",
-	"ReconciliationEvidence",
-	"ReconciliationFailureAction",
-	"ReconciliationResult",
-	"ReconciliationRule",
-	"ReconciliationRuleResult",
-	"ReconciliationSeverity",
-	"ReconciliationStatus",
-	"RowCountReconciliationEvaluator",
-	"RowCountReconciliationRule",
+    "CompositeReconciliationEvaluator",
+    "DefaultReconciliationEvaluatorResolver",
+    "FrozenReconciliationRule",
+    "ReconciliationEvaluator",
+    "ReconciliationEvaluatorResolver",
+    "ReconciliationEvidence",
+    "ReconciliationFailureAction",
+    "ReconciliationResult",
+    "ReconciliationRule",
+    "ReconciliationRuleResult",
+    "ReconciliationSeverity",
+    "ReconciliationStatus",
+    "RowCountReconciliationRule",
+    "SUPPORTED_RECONCILIATION_RULE_REFS",
 ]

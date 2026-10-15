@@ -4,85 +4,17 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
-from enum import StrEnum
-import json
 
-from .status import ReconciliationSeverity, ReconciliationStatus
-
-
-@dataclass(frozen=True, slots=True)
-class ReconciliationEvidence:
-    """Aggregate facts needed to reconcile one input-to-output delivery.
-
-    Counts must be computed by the Spark or Delta capability that owns the data. This contract
-    carries only bounded evidence, so it applies equally to Source-to-Bronze and Bronze-to-Silver.
-    """
-
-    input_rows: int | None
-    output_rows: int | None
-    rejected_rows: int | None = 0
-    input_ref: str | None = None
-    output_ref: str | None = None
-
-    def __post_init__(self) -> None:
-        for field_name in ("input_rows", "output_rows", "rejected_rows"):
-            value = getattr(self, field_name)
-            if value is not None and value < 0:
-                raise ValueError(f"{field_name} must be non-negative")
-
-
-@dataclass(frozen=True, slots=True)
-class ReconciliationRuleResult:
-    """Bounded outcome for one reconciliation rule."""
-
-    rule_id: str
-    passed: bool
-    expected_rows: int | None = None
-    actual_rows: int | None = None
-    detail: str | None = None
-    severity: ReconciliationSeverity = ReconciliationSeverity.CRITICAL
-
-
-@dataclass(frozen=True, slots=True)
-class ReconciliationResult:
-    """Pipeline-facing reconciliation outcome containing no business rows."""
-
-    run_id: str
-    passed: bool
-    rule_results: tuple[ReconciliationRuleResult, ...]
-    evidence_ref: str | None = None
-    status: ReconciliationStatus = ReconciliationStatus.PASSED
-
-    def __post_init__(self) -> None:
-        try:
-            object.__setattr__(self, "status", ReconciliationStatus(self.status))
-        except ValueError as error:
-            raise ValueError("status must be a supported evaluation status") from error
-
-    def to_json(self) -> str:
-        """Serialize bounded evidence for a pipeline activity output or evidence store."""
-
-        return json.dumps(asdict(self), separators=(",", ":"), sort_keys=True)
-
-    @property
-    def has_warnings(self) -> bool:
-        """Return whether non-blocking reconciliation rules failed."""
-
-        return self.status is ReconciliationStatus.WARNING
-
-    @property
-    def has_critical_failure(self) -> bool:
-        """Return whether the reconciliation result blocks this table delivery."""
-
-        return self.status is ReconciliationStatus.FAILED
-
-
-class ReconciliationFailureAction(StrEnum):
-    """Configured delivery treatment for a failed reconciliation rule."""
-
-    REPORT = "REPORT"
-    FAIL = "FAIL"
+from enterprise_fabric_framework.reconciliation.evidence import (
+    ReconciliationEvidence,
+    ReconciliationResult,
+    ReconciliationRuleResult,
+    ReconciliationStatus,
+)
+from enterprise_fabric_framework.reconciliation.rules import (
+    ReconciliationFailureAction,
+    ReconciliationSeverity,
+)
 
 
 class ReconciliationRule(ABC):
@@ -175,7 +107,7 @@ class CompositeReconciliationEvaluator(ReconciliationEvaluator):
         )
         non_blocking_failure = any(not result.passed for result in rule_results) and not critical_failure
         return ReconciliationResult(
-            run_id=run_id,
+            pipeline_run_id=run_id,
             passed=not critical_failure,
             rule_results=rule_results,
             status=(
@@ -214,27 +146,6 @@ class RowCountReconciliationRule(ReconciliationRule):
         )
 
 
-class RowCountReconciliationEvaluator(CompositeReconciliationEvaluator):
-    """Compatibility evaluator containing one configurable row-count rule."""
-
-    def __init__(
-        self,
-        rule_id: str = "row-count-balance",
-        *,
-        failure_action: ReconciliationFailureAction = ReconciliationFailureAction.FAIL,
-        severity: ReconciliationSeverity = ReconciliationSeverity.CRITICAL,
-    ) -> None:
-        super().__init__(
-            (
-                RowCountReconciliationRule(
-                    rule_id,
-                    failure_action=failure_action,
-                    severity=severity,
-                ),
-            )
-        )
-
-
 __all__ = [
     "CompositeReconciliationEvaluator",
     "ReconciliationEvaluator",
@@ -245,6 +156,5 @@ __all__ = [
     "ReconciliationRuleResult",
     "ReconciliationSeverity",
     "ReconciliationStatus",
-    "RowCountReconciliationEvaluator",
     "RowCountReconciliationRule",
 ]

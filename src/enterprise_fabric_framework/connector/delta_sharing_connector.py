@@ -51,7 +51,18 @@ class DeltaSharingConnector(Connector):
         self._credentials = credentials
         self._health_check_resource = _optional_resource(health_check_resource)
 
-    def read(self, table_name: str) -> DataFrame:
+    def table_version(self, table_name: str) -> int:
+        """Obtain actual provider metadata with the optional Delta Sharing Python client."""
+        if not table_name.strip():
+            raise ValueError("table_name must not be empty")
+        from delta_sharing import get_table_version
+
+        version = get_table_version(f"{self._credentials}#{table_name}")
+        if type(version) is not int or version < 0:
+            raise ValueError("provider returned an invalid Delta Sharing table version")
+        return version
+
+    def read(self, table_name: str, *, version: int | None = None) -> DataFrame:
         """Read all rows from one Delta Sharing table.
 
         Args:
@@ -64,7 +75,12 @@ class DeltaSharingConnector(Connector):
         if not table_name.strip():
             raise ValueError("table_name must not be empty")
 
-        return self._spark.read.format("deltaSharing").load(f"{self._credentials}#{table_name}")
+        reader = self._spark.read.format("deltaSharing")
+        if version is not None:
+            if version < 0:
+                raise ValueError("Delta Sharing source version must be non-negative")
+            reader = reader.option("versionAsOf", version)
+        return reader.load(f"{self._credentials}#{table_name}")
 
     def health(self) -> ConnectionHealth:
         """Read at most one row from the configured resource to prove provider access."""

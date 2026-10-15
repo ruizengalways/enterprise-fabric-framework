@@ -7,13 +7,16 @@ name = "enterprise-fabric-framework"
 version = "0.1.0"
 description = "Spark-first Microsoft Fabric data framework."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
+  "mssql-python>=1,<2",
   "pydantic>=2.13,<3",
-  "SQLAlchemy>=2.0,<2.1",
 ]
 
 [project.optional-dependencies]
+delta-sharing = ["delta-sharing>=1,<2"]
 dev = [
   "mypy>=1.15,<2",
   "pytest>=9,<10",
@@ -24,10 +27,13 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.data-files]
+"share/enterprise-fabric-framework/sql/control_plane" = ["sql/control_plane/*.sql"]
+
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --import-mode=importlib"
 
 [tool.ruff]
 target-version = "py313"

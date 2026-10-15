@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Protocol, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from enterprise_fabric_framework.contracts import (
-    BronzeManifestEvidence,
-    FrozenBronzePlan,
-    SourceReadEvidence,
-)
+from enterprise_fabric_framework.utils import quote_spark_relation
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame
@@ -19,30 +16,40 @@ else:
 
 @dataclass(slots=True)
 class BronzeWriteRequest:
-    bronze_run_id: str
     dataframe: DataFrame
-    plan: FrozenBronzePlan
-    source_evidence: SourceReadEvidence
+    target_table: str
+    user_metadata: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class BronzeWriteResult:
-    manifest: BronzeManifestEvidence
+class BronzeWriter(ABC):
+    """Registered implementation that appends data to one Bronze target."""
+
+    @abstractmethod
+    def write(self, request: BronzeWriteRequest) -> None:
+        """Append data to the requested target; returning means the append completed."""
+
+        raise NotImplementedError
 
 
-class BronzeWriter(Protocol):
-    """Registered implementation that appends one Bronze delivery."""
+class DeltaAppendBronzeWriter(BronzeWriter, ABC):
+    """Shared physical Delta append behavior for EVENT_LOG and SNAPSHOT writers."""
 
-    def write(self, request: BronzeWriteRequest) -> BronzeWriteResult:
-        """Publish an append-only Bronze delivery."""
-
-        ...
-
-
-def write_bronze(request: BronzeWriteRequest, writer: BronzeWriter) -> BronzeWriteResult:
-    """Invoke a registered Bronze writer."""
-
-    raise NotImplementedError
+    def write(self, request: BronzeWriteRequest) -> None:
+        writer = request.dataframe.write.format("delta").mode("append")
+        if request.user_metadata is not None:
+            writer = writer.option("userMetadata", request.user_metadata)
+        writer.saveAsTable(quote_spark_relation(request.target_table))
 
 
-__all__ = ["BronzeWriteRequest", "BronzeWriteResult", "BronzeWriter", "write_bronze"]
+def write_bronze(request: BronzeWriteRequest, writer: BronzeWriter) -> None:
+    """Invoke a Bronze writer through the public writer contract."""
+
+    writer.write(request)
+
+
+__all__ = [
+    "BronzeWriteRequest",
+    "BronzeWriter",
+    "DeltaAppendBronzeWriter",
+    "write_bronze",
+]

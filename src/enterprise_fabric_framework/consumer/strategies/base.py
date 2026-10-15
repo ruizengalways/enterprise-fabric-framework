@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
-from enterprise_fabric_framework.contracts import FrozenSilverPlan, SilverBatchEvidence
+from enterprise_fabric_framework.consumer.delivery import FrozenSilverPlan, SilverBatchEvidence
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame

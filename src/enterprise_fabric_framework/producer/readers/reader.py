@@ -1,4 +1,4 @@
-"""Abstract source-reader contract for Source-to-Bronze pipeline capabilities."""
+"""Abstract source-reader contract for Source-to-Bronze implementations."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, Self, TypeAlias
+
+from enterprise_fabric_framework.producer_api import SourceBoundary
 
 DataFrame = Any
 
@@ -20,7 +22,7 @@ class SourceReadable(Protocol):
 
 
 class SourceCaptureMode(StrEnum):
-    """Supported source-read modes selected by the frozen producer plan."""
+    """Supported source-read modes selected by the prepared execution spec."""
 
     FULL = "FULL"
     WATERMARK = "WATERMARK"
@@ -52,7 +54,7 @@ class SnapshotReadBoundary:
     """Source version selected for a complete snapshot read.
 
     ``source_version`` is optional because some sources cannot expose a stable snapshot version.
-    When available, the pipeline manager proves and supplies it before the reader starts.
+    When available, the reader obtains it during boundary preparation before the data read.
     """
 
     source_version: str | int | None = None
@@ -64,10 +66,13 @@ class WatermarkReadBoundary:
 
     lower_bound: object
     upper_bound: object
+    source_version: int | None = None
 
     def __post_init__(self) -> None:
         if self.lower_bound is None or self.upper_bound is None:
             raise ValueError("watermark boundaries must not be None")
+        if self.source_version is not None and self.source_version < 0:
+            raise ValueError("source_version must be non-negative")
 
 
 SourceReadBoundary: TypeAlias = SnapshotReadBoundary | WatermarkReadBoundary
@@ -79,7 +84,7 @@ class SourceReadEvidence:
 
     ``source_row_count`` remains ``None`` unless a reader obtains it without changing the
     source-read contract. Readers must not trigger an additional Spark action solely to populate
-    this field unless their capability explicitly requires that cost.
+    this field unless their reader implementation explicitly requires that cost.
     """
 
     source_object: str
@@ -94,11 +99,11 @@ class SourceReadEvidence:
 
 @dataclass(frozen=True, slots=True)
 class SourceReadRequest:
-    """Input assembled by the pipeline manager for one frozen source read.
+    """Input assembled by runtime from capture selection and reader source metadata.
 
     Args:
         plan: Source configuration selected before the run starts.
-        boundary: Boundary proven by the pipeline manager before invoking the reader.
+        boundary: Boundary prepared by the capture policy and reader before reading rows.
 
     Example:
         >>> plan = SourceReadPlan(
@@ -142,6 +147,7 @@ class SourceReadRequest:
         plan: SourceReadPlan,
         lower_bound: object,
         upper_bound: object,
+        source_version: int | None = None,
     ) -> Self:
         """Create a request for one inclusive/exclusive watermark interval."""
 
@@ -150,6 +156,7 @@ class SourceReadRequest:
             boundary=WatermarkReadBoundary(
                 lower_bound=lower_bound,
                 upper_bound=upper_bound,
+                source_version=source_version,
             ),
         )
 
@@ -175,11 +182,11 @@ class SourceReadResult:
 class SourceReader(ABC):
     """Base class for a customized Source-to-Bronze reader.
 
-    Subclass this type when a producer pipeline needs source-specific capture logic and bounded
+    Subclass this type when a producer pipeline needs source-specific reading and bounded
     evidence. Pass a concrete connector, such as ``DeltaSharingConnector``, to the reader. This
-    base owns snapshot and watermark capture semantics; the connector owns its physical transport
-    setup and primitive table read. A pipeline manager builds ``SourceReadRequest`` after it has
-    frozen the plan, acquired any required lease, and proven the source boundary. The reader does
+    base executes capture selections in Spark; the connector owns its physical transport
+    setup and primitive table read. Runtime builds ``SourceReadRequest`` from the capture policy after acquiring any required lease
+    and obtaining source metadata through the reader. The reader does
     not own lifecycle logging or cursor advancement.
 
     Example:
@@ -202,6 +209,10 @@ class SourceReader(ABC):
 
         self._connector = connector
 
+    def prepare_boundary(self, source_object: str, boundary: SourceBoundary) -> SourceBoundary:
+        """Validate or enrich capture selection using connector-specific metadata only."""
+        return boundary
+
     def snapshot(self, table_name: str) -> DataFrame:
         """Read a complete snapshot from one configured source object."""
 
@@ -217,7 +228,7 @@ class SourceReader(ABC):
         """Build the standard result for rows selected by ``request``.
 
         Specialized readers can pass a count obtained from a source-native statistic or override
-        this method to add capability-specific evidence.
+        this method to add reader-specific evidence.
         """
 
         return SourceReadResult(
@@ -244,9 +255,7 @@ class SourceReader(ABC):
             )
         if request.plan.capture_mode is SourceCaptureMode.WATERMARK:
             if not self.supports_watermark:
-                raise NotImplementedError(
-                    f"{type(self).__name__} does not support WATERMARK reads"
-                )
+                raise NotImplementedError(f"{type(self).__name__} does not support WATERMARK reads")
             boundary = request.boundary
             if not isinstance(boundary, WatermarkReadBoundary):
                 raise TypeError("a WATERMARK read requires a WatermarkReadBoundary")

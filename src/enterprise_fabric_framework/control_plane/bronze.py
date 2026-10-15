@@ -1,178 +1,243 @@
-"""Fabric SQL control-plane manager for frozen Source-to-Bronze runs."""
+"""Storage-independent Source-to-Bronze control-plane manager."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from abc import abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from uuid import uuid4
+from typing import Literal
 
-from enterprise_fabric_framework.producer.readers import (
-    SourceCaptureMode,
-    SourceReadBoundary,
-    SourceReadPlan,
-    SourceReadRequest,
-    SourceReadResult,
-    SourceReader,
+from enterprise_fabric_framework.contracts import canonical_json
+from enterprise_fabric_framework.reconciliation import ReconciliationResult
+from enterprise_fabric_framework.producer_api import (
+    BronzeManifestResult,
+    ExecutionGroupResult,
+    ExecutionResultHandler,
+    ProducerRunResult,
+    PreparedBronzeExecution,
+    PreparedExecutionGroup,
+    ProducerExecutionSpec,
+    SourceBoundary,
+    SourceCursor,
+    Lease,
 )
-
-from .base import ControlPlaneManager, _optional_text, _required_text
-
-
-class BronzeCompletionState(StrEnum):
-    """Completion states accepted by the Bronze manifest contract."""
-
-    PENDING = "PENDING"
-    COMPLETE = "COMPLETE"
-    FAILED = "FAILED"
+from .base import ControlPlaneManager
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenBronzeReaderPlan:
-    """The reader-specific projection of one frozen Bronze run."""
+class BronzePersistencePolicy:
+    """Choose whether post-run diagnostic evidence is persisted in detail."""
 
-    bronze_run_id: str
-    source_to_bronze_config_id: str
-    bronze_relation_ref: str
-    source_boundary_ref: str | None
-    source_read_plan: SourceReadPlan
+    persist_diagnostic_evidence: bool = True
 
-    def request_for(self, boundary: SourceReadBoundary) -> SourceReadRequest:
-        """Combine the frozen source settings with a boundary proven for this run."""
+    @classmethod
+    def minimal(cls) -> BronzePersistencePolicy:
+        """Keep lifecycle state and terminal summaries, omitting detailed evidence writes."""
 
-        return SourceReadRequest(plan=self.source_read_plan, boundary=boundary)
+        return cls(persist_diagnostic_evidence=False)
 
 
-@dataclass(frozen=True, slots=True)
-class BronzePublication:
-    """Bounded Bronze publication evidence supplied after data has been written."""
+class BronzeControlPlaneManager(ControlPlaneManager):
+    """Subclass to map the Bronze lifecycle to a company's ops and audit storage.
 
-    delivery_id: str
-    bronze_run_id: str
-    source_to_bronze_config_id: str
-    bronze_relation_ref: str
-    completion_state: BronzeCompletionState
-    source_boundary_ref: str | None = None
-    snapshot_identity_ref: str | None = None
-    delta_version: int | None = None
-    published_rows: int | None = None
-    rejected_rows: int | None = None
-    evidence_ref: str | None = None
+    This base has no connector or database-layout dependencies. Implement its abstract
+    lifecycle methods; evidence-recording methods inherited from ``ControlPlaneManager`` are
+    optional no-op hooks.
+    """
 
-    def __post_init__(self) -> None:
-        for field_name in (
-            "delivery_id",
-            "bronze_run_id",
-            "source_to_bronze_config_id",
-            "bronze_relation_ref",
-        ):
-            if not getattr(self, field_name).strip():
-                raise ValueError(f"{field_name} must not be empty")
-        for field_name in ("delta_version", "published_rows", "rejected_rows"):
-            value = getattr(self, field_name)
-            if value is not None and value < 0:
-                raise ValueError(f"{field_name} must be non-negative")
-
-
-class BronzeControlPlaneManager(ControlPlaneManager[FrozenBronzeReaderPlan]):
-    """Moves frozen Bronze settings into readers and bounded evidence back to SQL."""
-
-    _LOAD_PLAN = """
-EXEC control.usp_get_bronze_reader_plan @bronze_run_id = :bronze_run_id
-"""
-
-    _RECORD_MANIFEST = """
-EXEC control.usp_record_bronze_manifest
-    @delivery_id = :delivery_id,
-    @bronze_run_id = :bronze_run_id,
-    @source_to_bronze_config_id = :source_to_bronze_config_id,
-    @bronze_relation_ref = :bronze_relation_ref,
-    @completion_state = :completion_state,
-    @source_boundary_ref = :source_boundary_ref,
-    @snapshot_identity_ref = :snapshot_identity_ref,
-    @delta_version = :delta_version,
-    @selected_rows = :selected_rows,
-    @published_rows = :published_rows,
-    @rejected_rows = :rejected_rows,
-    @evidence_ref = :evidence_ref
-"""
-
-    def load_plan(self, run_id: str) -> FrozenBronzeReaderPlan:
-        """Load the immutable reader configuration for one planned Bronze run."""
-
-        if not run_id.strip():
-            raise ValueError("bronze_run_id must not be empty")
-        row = self._fetch_one(self._LOAD_PLAN, {"bronze_run_id": run_id})
-        if row is None:
-            raise LookupError(f"no frozen Bronze reader plan exists for {run_id!r}")
-        return _plan_from_row(row)
-
-    def load_bronze_reader_plan(self, bronze_run_id: str) -> FrozenBronzeReaderPlan:
-        """Load the immutable reader configuration for one planned Bronze run."""
-
-        return self.load_plan(bronze_run_id)
-
-    def read(
+    def __init__(
         self,
-        bronze_run_id: str,
-        reader: SourceReader,
-        boundary: SourceReadBoundary,
-    ) -> SourceReadResult:
-        """Pass the selected frozen settings and proven boundary to one reader."""
-
-        return reader.read(self.load_plan(bronze_run_id).request_for(boundary))
-
-    def record_bronze_manifest(
-        self,
-        publication: BronzePublication,
-        read_result: SourceReadResult,
+        *,
+        persistence_policy: BronzePersistencePolicy | None = None,
+        commit_metadata_enabled: bool = False,
     ) -> None:
-        """Record bounded publication evidence after Bronze publication.
+        self._persistence_policy = persistence_policy or BronzePersistencePolicy()
+        self._commit_metadata_enabled = commit_metadata_enabled
 
-        This method never sends ``read_result.dataframe`` to SQL and never advances a source
-        cursor. Cursor advancement is a separate fenced operation after complete publication.
-        """
+    @property
+    def result_handler(self) -> ExecutionResultHandler:
+        """Use manager result hooks by default; override to select an independent handler."""
 
-        self._execute(
-            self._RECORD_MANIFEST,
+        return self
+
+    @property
+    def persistence_policy(self) -> BronzePersistencePolicy:
+        return getattr(self, "_persistence_policy", BronzePersistencePolicy())
+
+    @abstractmethod
+    def load_configurations(
+        self,
+        execution_group_id: str | None = None,
+        *,
+        source_to_bronze_config_ids: Sequence[str] | None = None,
+    ) -> Mapping[str, ProducerExecutionSpec]:
+        """Read enabled table parameters and return normalized execution specifications."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def prepare_execution(
+        self,
+        configurations: Mapping[str, ProducerExecutionSpec | Mapping[str, object]],
+        *,
+        execution_group_id: str | None = None,
+        config_source: Literal["control_table", "inline"] = "inline",
+        verbose: bool = True,
+        save_snapshot: bool = True,
+        source_reader_names: frozenset[str] | None = None,
+    ) -> PreparedExecutionGroup:
+        """Validate explicit table parameters and allocate a fresh Run without loading parameters."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def claim_bronze_run(
+        self,
+        execution: PreparedBronzeExecution,
+        worker_id: str,
+    ) -> tuple[Lease, ...]:
+        """Claim one table execution and its leases atomically."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def load_source_cursor(
+        self,
+        execution: PreparedBronzeExecution,
+        leases: Sequence[Lease],
+    ) -> SourceCursor:
+        """Read current progress after a claim, with lease checks when the project uses leases."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def resolve_source_boundary(
+        self,
+        execution: PreparedBronzeExecution,
+        cursor: SourceCursor,
+        boundary: SourceBoundary,
+    ) -> SourceBoundary:
+        """Persist the first boundary and return it on a retry of this table execution."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def validate_leases(self, leases: Sequence[Lease]) -> None:
+        """Reject expired leases or stale owners and fencing tokens."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def renew_leases(self, leases: Sequence[Lease]) -> None:
+        """Extend leases only when ownership and fencing tokens still match."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def record_bronze_manifest_result(
+        self, execution: PreparedBronzeExecution, result: BronzeManifestResult
+    ) -> None:
+        """Persist publication evidence idempotently for this composite execution key."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def advance_source_cursor(
+        self,
+        execution: PreparedBronzeExecution,
+        cursor: SourceCursor,
+        boundary: SourceBoundary,
+        manifest: BronzeManifestResult,
+        reconciliation_result: ReconciliationResult,
+        leases: Sequence[Lease],
+    ) -> None:
+        """Advance by compare-and-swap only with current fencing and successful evidence."""
+
+        raise NotImplementedError
+
+    def build_commit_metadata(
+        self,
+        execution: PreparedBronzeExecution,
+    ) -> str | None:
+        """Optionally create opaque metadata for this physical append invocation."""
+
+        if not getattr(self, "_commit_metadata_enabled", False):
+            return None
+        return canonical_json(
             {
-                "delivery_id": publication.delivery_id,
-                "bronze_run_id": publication.bronze_run_id,
-                "source_to_bronze_config_id": publication.source_to_bronze_config_id,
-                "bronze_relation_ref": publication.bronze_relation_ref,
-                "completion_state": publication.completion_state.value,
-                "source_boundary_ref": publication.source_boundary_ref,
-                "snapshot_identity_ref": publication.snapshot_identity_ref,
-                "delta_version": publication.delta_version,
-                "selected_rows": read_result.evidence.source_row_count,
-                "published_rows": publication.published_rows,
-                "rejected_rows": publication.rejected_rows,
-                "evidence_ref": publication.evidence_ref,
-            },
+                "schema_version": 1,
+                "operation_marker": f"append-{uuid4().hex}",
+                "pipeline_run_id": execution.pipeline_run_id,
+                "source_to_bronze_config_id": execution.source_to_bronze_config_id,
+            }
         )
 
+    @abstractmethod
+    def record_bronze_run_result(self, result: ProducerRunResult) -> None:
+        """Persist terminal evidence idempotently for this run and worker attempt."""
 
-def _plan_from_row(row: Mapping[str, object]) -> FrozenBronzeReaderPlan:
-    try:
-        capture_mode = SourceCaptureMode(_required_text(row, "capture_mode").upper())
-    except ValueError as error:
-        raise ValueError(f"unsupported control-plane capture_mode: {row.get('capture_mode')!r}") from error
-    watermark_column = _optional_text(row, "watermark_column")
-    return FrozenBronzeReaderPlan(
-        bronze_run_id=_required_text(row, "bronze_run_id"),
-        source_to_bronze_config_id=_required_text(row, "source_to_bronze_config_id"),
-        bronze_relation_ref=_required_text(row, "bronze_relation_ref"),
-        source_boundary_ref=_optional_text(row, "source_boundary_ref"),
-        source_read_plan=SourceReadPlan(
-            source_object=_required_text(row, "source_object_ref"),
-            capture_mode=capture_mode,
-            watermark_column=watermark_column,
-        ),
-    )
+        raise NotImplementedError
+
+    def handle_run_result(
+        self,
+        result: ProducerRunResult,
+        execution: PreparedBronzeExecution,
+    ) -> None:
+        """Route complete producer evidence through this manager's persistence policy."""
+
+        if self.persistence_policy.persist_diagnostic_evidence and (
+            result.schema_validation is not None
+            and result.schema_validation.pipeline_run_id == result.pipeline_run_id
+            and result.schema_validation.source_to_bronze_config_id
+            == result.source_to_bronze_config_id
+            and result.schema_validation.schema_ref
+            == execution.execution_spec.schema_policy.schema_ref
+        ):
+            self.record_schema_result(result.schema_validation)
+        if (
+            self.persistence_policy.persist_diagnostic_evidence
+            and result.quality is not None
+            and result.quality.pipeline_run_id == result.pipeline_run_id
+            and result.quality.source_to_bronze_config_id == result.source_to_bronze_config_id
+        ):
+            self.record_quality_result(result.quality)
+        if (
+            self.persistence_policy.persist_diagnostic_evidence
+            and result.reconciliation is not None
+            and result.reconciliation.pipeline_run_id == result.pipeline_run_id
+            and result.reconciliation.source_to_bronze_config_id
+            == result.source_to_bronze_config_id
+        ):
+            self.record_reconciliation_result(result.reconciliation)
+        if (
+            result.pipeline_run_id != execution.pipeline_run_id
+            or result.source_to_bronze_config_id != execution.source_to_bronze_config_id
+        ):
+            raise ValueError("producer result identity does not match the prepared execution")
+        run_result_values = result.model_dump(mode="python")
+        if not self.persistence_policy.persist_diagnostic_evidence:
+            for field in (
+                "source_read",
+                "schema_validation",
+                "quality",
+                "reconciliation",
+            ):
+                run_result_values[field] = None
+            run_result_values["evidence_refs"] = ()
+        self.record_bronze_run_result(ProducerRunResult.model_validate(run_result_values))
+
+    @abstractmethod
+    def release_leases(self, leases: Sequence[Lease]) -> None:
+        """Release only matching ownership while preserving monotonically increasing fences."""
+
+        raise NotImplementedError
+
+    @abstractmethod
+    def record_execution_group_result(self, result: ExecutionGroupResult) -> None:
+        """Persist the aggregate outcome for this group and worker attempt."""
+
+        raise NotImplementedError
 
 
-__all__ = [
-    "BronzeCompletionState",
-    "BronzeControlPlaneManager",
-    "BronzePublication",
-    "FrozenBronzeReaderPlan",
-]
+__all__ = ["BronzeControlPlaneManager", "BronzePersistencePolicy"]

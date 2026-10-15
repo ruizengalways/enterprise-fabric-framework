@@ -1,1 +1,1 @@
-"""Source-to-Bronze producer runtime and registered source integrations."""
+"""Source-to-Bronze runtime composed from owner-local resolvers."""

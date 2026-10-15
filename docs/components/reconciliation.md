@@ -8,6 +8,14 @@ Bronze-to-Silver: only the source of the input and output evidence changes.
 
 ## Contracts
 
+The `reconciliation` package owns its frozen rule, severity, action, status, evidence, and result
+contracts. Producer and future consumer plans compose those same types rather than defining
+layer-specific copies.
+
+The package publishes `SUPPORTED_RECONCILIATION_RULE_REFS` for discovery. The default
+`ReconciliationEvaluatorResolver` supports `row_count_balance@1`. A new released reconciliation
+rule and its reference are added here, not to a global registry.
+
 `ReconciliationEvidence` carries input, output, and rejected row counts plus optional immutable
 input/output references. It contains no business rows. `ReconciliationEvaluator` is the abstract
 extension point; its `evaluate(evidence, run_id=...)` method returns a bounded
@@ -15,11 +23,10 @@ extension point; its `evaluate(evidence, run_id=...)` method returns a bounded
 `CompositeReconciliationEvaluator` evaluates every configured `ReconciliationRule`, allowing
 custom count, hash, aggregate, or domain-specific rules to run together.
 
-`RowCountReconciliationEvaluator` is the standard rule. It proves the accounting invariant:
+The default resolver composes `RowCountReconciliationRule` inside
+`CompositeReconciliationEvaluator` to prove the accounting invariant:
 
-$$
-	ext{input rows} = \text{output rows} + \text{rejected rows}
-$$
+`input rows = output rows + rejected rows`
 
 Missing required counts or an imbalance fail reconciliation. A producer or consumer must not mark
 its manifest successful when reconciliation fails.
@@ -33,6 +40,6 @@ group to continue.
 
 Subclass `ReconciliationEvaluator` for aggregate comparisons that require business semantics, such
 as key-level completeness, distributed checksums, financial totals, or target-specific mutation
-counts. Compute those aggregates with Spark/Delta, retain detailed evidence externally when
-required, and return references and aggregate outcomes only. The same subclass can be injected
-into Source-to-Bronze or Bronze-to-Silver runtime composition.
+counts. Extend or replace `ReconciliationEvaluatorResolver` to advertise its stable reference in
+released code. Compute aggregates with Spark/Delta, retain detailed evidence externally when
+required, and return references and aggregate outcomes only.

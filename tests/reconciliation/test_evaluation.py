@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import unittest
+
+from pydantic import ValidationError
 
 from enterprise_fabric_framework.reconciliation import (
     CompositeReconciliationEvaluator,
@@ -10,7 +13,7 @@ from enterprise_fabric_framework.reconciliation import (
     ReconciliationRuleResult,
     ReconciliationSeverity,
     ReconciliationStatus,
-    RowCountReconciliationEvaluator,
+    RowCountReconciliationRule,
 )
 
 
@@ -24,34 +27,65 @@ class _FailingRule(ReconciliationRule):
         )
 
 
-class RowCountReconciliationEvaluatorTests(unittest.TestCase):
-    def test_passes_when_published_and_rejected_rows_account_for_input(self) -> None:
-        result = RowCountReconciliationEvaluator().evaluate(
-            ReconciliationEvidence(input_rows=12, output_rows=10, rejected_rows=2),
-            run_id="bronze-42",
+class RowCountReconciliationRuleTests(unittest.TestCase):
+    def test_rule_result_keyword_contract_and_json_are_stable(self) -> None:
+        result = ReconciliationRuleResult(
+            rule_id="row-count-balance",
+            passed=False,
+            expected_rows=12,
+            actual_rows=11,
+            detail="row-count balance mismatch",
         )
 
-        self.assertTrue(result.passed)
-        self.assertEqual(result.rule_results[0].expected_rows, 12)
-        self.assertEqual(result.rule_results[0].actual_rows, 12)
+        self.assertEqual(
+            json.loads(result.to_json()),
+            {
+                "schema_version": 1,
+                "rule_id": "row-count-balance",
+                "passed": False,
+                "expected_rows": 12,
+                "actual_rows": 11,
+                "detail": "row-count balance mismatch",
+                "severity": "CRITICAL",
+            },
+        )
+        with self.assertRaises(ValidationError):
+            ReconciliationRuleResult(
+                rule_id="row-count-balance",
+                passed=True,
+                expected_rows=-1,
+            )
+        with self.assertRaises(ValidationError):
+            ReconciliationRuleResult(
+                rule_id="row-count-balance",
+                passed=False,
+                detail="x" * 1025,
+            )
+
+    def test_passes_when_published_and_rejected_rows_account_for_input(self) -> None:
+        rule_result = RowCountReconciliationRule("row-count-balance").evaluate(
+            ReconciliationEvidence(input_rows=12, output_rows=10, rejected_rows=2)
+        )
+
+        self.assertTrue(rule_result.passed)
+        self.assertEqual(rule_result.expected_rows, 12)
+        self.assertEqual(rule_result.actual_rows, 12)
 
     def test_fails_when_required_row_count_evidence_is_missing(self) -> None:
-        result = RowCountReconciliationEvaluator().evaluate(
-            ReconciliationEvidence(input_rows=None, output_rows=12),
-            run_id="silver-42",
+        rule_result = RowCountReconciliationRule("row-count-balance").evaluate(
+            ReconciliationEvidence(input_rows=None, output_rows=12)
         )
 
-        self.assertFalse(result.passed)
-        self.assertIn("required", result.rule_results[0].detail or "")
+        self.assertFalse(rule_result.passed)
+        self.assertIn("required", rule_result.detail or "")
 
     def test_fails_when_row_counts_do_not_balance(self) -> None:
-        result = RowCountReconciliationEvaluator().evaluate(
-            ReconciliationEvidence(input_rows=12, output_rows=10, rejected_rows=1),
-            run_id="bronze-42",
+        rule_result = RowCountReconciliationRule("row-count-balance").evaluate(
+            ReconciliationEvidence(input_rows=12, output_rows=10, rejected_rows=1)
         )
 
-        self.assertFalse(result.passed)
-        self.assertEqual(result.rule_results[0].detail, "row-count balance mismatch")
+        self.assertFalse(rule_result.passed)
+        self.assertEqual(rule_result.detail, "row-count balance mismatch")
 
     def test_warning_rules_are_recorded_without_blocking_the_delivery(self) -> None:
         result = CompositeReconciliationEvaluator(

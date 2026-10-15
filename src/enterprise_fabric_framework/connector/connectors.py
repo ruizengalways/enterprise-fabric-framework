@@ -29,8 +29,8 @@ class Connector(ABC):
     """Base class for configured physical transports.
 
     Every connector returns bounded health evidence. Connector-specific operations stay with their
-    owning runtime: Spark readers own source reads, SQL connectors own database sessions, and API
-    connectors own credential renewal.
+    owning runtime: Spark readers own source reads, control-plane managers own SQL transactions,
+    and API connectors own credential renewal.
     """
 
     @abstractmethod

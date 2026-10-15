@@ -1,8 +1,8 @@
-"""Fabric SQL Database access used by control-plane adapters."""
+"""Physical connection access to a Microsoft Fabric SQL Database."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable
 from typing import Any
 
 from enterprise_fabric_framework.connector.connectors import (
@@ -11,107 +11,73 @@ from enterprise_fabric_framework.connector.connectors import (
     Connector,
 )
 
-SqlParameters = Mapping[str, object]
-SqlRow = Mapping[str, object]
-
 
 class FabricSqlDatabase(Connector):
-    """Parameterized SQLAlchemy access to one Fabric SQL Database.
+    """Create raw DB-API connections through Microsoft's ``mssql-python`` driver.
 
-    The connection URL and its secret-bearing authentication options are resolved by the
-    deployment. Framework metadata stores logical connection references, never these values.
+    SQL statements, parameter binding, result mapping, and transaction policy belong to the
+    control-plane manager that uses this connector.
     """
 
     def __init__(
         self,
-        connection_url: str,
+        connection_string: str,
         *,
-        connect_args: Mapping[str, object] | None = None,
-        **engine_options: object,
+        connection_factory: Callable[[], Any] | None = None,
     ) -> None:
-        """Create a database adapter from a SQLAlchemy-compatible connection URL."""
-
-        from sqlalchemy import create_engine
-
-        self._engine = create_engine(
-            connection_url,
-            connect_args=dict(connect_args or {}),
-            **engine_options,
-        )
+        if not connection_string.strip():
+            raise ValueError("connection_string must not be empty")
+        self._connection_string = connection_string
+        self._connection_factory = connection_factory or self._mssql_connection
 
     @classmethod
-    def from_engine(cls, engine: Any) -> FabricSqlDatabase:
-        """Wrap an existing SQLAlchemy engine, primarily for deployment composition and tests."""
+    def from_connection_factory(
+        cls,
+        connection_factory: Callable[[], Any],
+    ) -> FabricSqlDatabase:
+        """Build a connector around a deployment or test DB-API connection factory."""
 
-        database = cls.__new__(cls)
-        database._engine = engine
-        return database
+        return cls("injected-db-api-connection", connection_factory=connection_factory)
 
-    def new_session(self) -> _SqlAlchemyConnection:
-        """Open a connection for a control-plane read operation."""
+    def _mssql_connection(self) -> Any:
+        from mssql_python import connect
 
-        return _SqlAlchemyConnection(self._engine.connect())
+        return connect(self._connection_string)
 
-    def connect(self) -> _SqlAlchemyConnection:
-        """Open a connection for a control-plane read operation."""
+    def connect(self) -> Any:
+        """Return one raw DB-API connection for the caller to manage."""
 
-        return self.new_session()
-
-    def begin(self) -> _SqlAlchemyConnection:
-        """Open a transaction for a control-plane write operation."""
-
-        return _SqlAlchemyConnection(self._engine.begin())
-
-    def renew(self) -> None:
-        """Discard pooled connections so later operations establish fresh database sessions."""
-
-        self._engine.dispose()
+        return self._connection_factory()
 
     def health(self) -> ConnectionHealth:
-        """Verify that the configured database accepts a minimal command."""
-
+        connection: Any | None = None
+        cursor: Any | None = None
         try:
-            with self.new_session() as connection:
-                connection.execute("SELECT 1", {})
+            connection = self.connect()
+            cursor = connection.cursor()
+            cursor.execute("SELECT 1 AS healthy", ())
+            cursor.fetchone()
         except Exception as error:
             return ConnectionHealth(
                 connector_type=type(self).__name__,
                 status=ConnectionHealthStatus.UNHEALTHY,
                 detail=type(error).__name__,
             )
+        finally:
+            _close(cursor)
+            _close(connection)
         return ConnectionHealth(
             connector_type=type(self).__name__,
             status=ConnectionHealthStatus.HEALTHY,
         )
 
-    def close(self) -> None:
-        """Release the SQLAlchemy connection pool owned by this connector."""
 
-        self.renew()
-
-
-class _SqlAlchemyConnection:
-    """Adapts SQLAlchemy's executable statements to the manager's parameterized SQL strings."""
-
-    def __init__(self, context: Any) -> None:
-        self._context = context
-        self._connection: Any | None = None
-
-    def __enter__(self) -> _SqlAlchemyConnection:
-        self._connection = self._context.__enter__()
-        return self
-
-    def __exit__(self, *arguments: object) -> bool | None:
-        return self._context.__exit__(*arguments)
-
-    def execute(self, statement: str, parameters: SqlParameters) -> Any:
-        """Execute a parameterized statement through the active SQLAlchemy connection."""
-
-        from sqlalchemy import text
-
-        if self._connection is None:
-            raise RuntimeError("connection must be used as a context manager")
-        return self._connection.execute(text(statement), dict(parameters))
+def _close(resource: Any | None) -> None:
+    if resource is None:
+        return
+    close = getattr(resource, "close", None)
+    if callable(close):
+        close()
 
 
-__all__ = ["FabricSqlDatabase", "SqlParameters", "SqlRow"]
+__all__ = ["FabricSqlDatabase"]

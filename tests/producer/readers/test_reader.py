@@ -9,6 +9,7 @@ from enterprise_fabric_framework.connector.connectors import (
 )
 from enterprise_fabric_framework.connector.delta_sharing_connector import DeltaSharingConnector
 from enterprise_fabric_framework.producer.readers.delta_sharing_reader import DeltaSharingReader
+from enterprise_fabric_framework.producer.readers.jdbc_reader import JdbcReader
 from enterprise_fabric_framework.producer.readers.reader import (
     SnapshotReadBoundary,
     SnapshotSourceReader,
@@ -66,12 +67,21 @@ class _SparkReader:
         self._dataframe = dataframe
         self.format_name: str | None = None
         self.loaded_path: str | None = None
+        self.option_values: dict[str, object] = {}
 
     def format(self, format_name: str) -> _SparkReader:
         self.format_name = format_name
         return self
 
-    def load(self, path: str) -> _DataFrame:
+    def option(self, name: str, value: object) -> _SparkReader:
+        self.option_values[name] = value
+        return self
+
+    def options(self, **values: object) -> _SparkReader:
+        self.option_values.update(values)
+        return self
+
+    def load(self, path: str | None = None) -> _DataFrame:
         self.loaded_path = path
         return self._dataframe
 
@@ -105,7 +115,7 @@ class SourceReadRequestTests(unittest.TestCase):
     def test_delta_sharing_reader_uses_the_delta_sharing_connector(self) -> None:
         dataframe = _DataFrame()
         spark = _SparkSession(dataframe)
-        reader = DeltaSharingReader(DeltaSharingConnector(spark, "profile.json"))
+        reader = DeltaSharingReader(spark, profile_path="profile.json")
         request = SourceReadRequest.for_watermark(
             SourceReadPlan(
                 source_object="share.schema.customer",
@@ -114,6 +124,7 @@ class SourceReadRequestTests(unittest.TestCase):
             ),
             lower_bound="2026-09-24T00:00:00Z",
             upper_bound="2026-09-25T00:00:00Z",
+            source_version=17,
         )
 
         result = reader.read(request)
@@ -121,6 +132,7 @@ class SourceReadRequestTests(unittest.TestCase):
         self.assertIs(result.dataframe, dataframe)
         self.assertEqual(spark.read.format_name, "deltaSharing")
         self.assertEqual(spark.read.loaded_path, "profile.json#share.schema.customer")
+        self.assertEqual(spark.read.option_values, {"versionAsOf": 17})
         self.assertIsNotNone(dataframe.predicate)
 
     def test_snapshot_reader_reads_the_configured_source(self) -> None:
@@ -140,6 +152,64 @@ class SourceReadRequestTests(unittest.TestCase):
         self.assertEqual(connector.table_name, "crm.customer")
         self.assertEqual(result.evidence.boundary, SnapshotReadBoundary(source_version="42"))
         self.assertIsNone(result.evidence.source_row_count)
+
+    def test_jdbc_reader_executes_a_bounded_watermark_read(self) -> None:
+        dataframe = _DataFrame()
+        spark = _SparkSession(dataframe)
+        reader = JdbcReader(
+            spark,
+            url="jdbc:sqlserver://crm.example:1433;databaseName=crm",
+            username="runtime-user",
+            password="runtime-password",
+            options={"driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver"},
+        )
+        request = SourceReadRequest.for_watermark(
+            SourceReadPlan(
+                source_object="dbo.customer",
+                capture_mode=SourceCaptureMode.WATERMARK,
+                watermark_column="modified_at",
+            ),
+            lower_bound="2026-09-24T00:00:00Z",
+            upper_bound="2026-09-25T00:00:00Z",
+        )
+
+        result = reader.read(request)
+
+        self.assertIs(result.dataframe, dataframe)
+        self.assertEqual(spark.read.format_name, "jdbc")
+        self.assertIsNone(spark.read.loaded_path)
+        self.assertEqual(
+            spark.read.option_values,
+            {
+                "url": "jdbc:sqlserver://crm.example:1433;databaseName=crm",
+                "dbtable": "dbo.customer",
+                "driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+                "user": "runtime-user",
+                "password": "runtime-password",
+            },
+        )
+        self.assertEqual(
+            dataframe.predicate.value if dataframe.predicate else None,
+            "(modified_at >= 2026-09-24T00:00:00Z) AND (modified_at < 2026-09-25T00:00:00Z)",
+        )
+
+    def test_jdbc_reader_rejects_a_source_version_it_cannot_prove(self) -> None:
+        reader = JdbcReader(
+            _SparkSession(_DataFrame()),
+            url="jdbc:sqlserver://crm.example:1433",
+            username="runtime-user",
+            password="runtime-password",
+        )
+        request = SourceReadRequest.for_snapshot(
+            SourceReadPlan(
+                source_object="dbo.customer",
+                capture_mode=SourceCaptureMode.FULL,
+            ),
+            source_version=17,
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not support source-version"):
+            reader.read(request)
 
     def test_delta_sharing_connector_proves_access_with_one_source_row(self) -> None:
         dataframe = _DataFrame()

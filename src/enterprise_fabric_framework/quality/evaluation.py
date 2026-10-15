@@ -5,14 +5,18 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from enterprise_fabric_framework.quality.results import (
+from enterprise_fabric_framework.quality.evidence import (
+    DataQualityStatus,
     QualityRuleResult,
     QualityRunResult,
 )
-from enterprise_fabric_framework.quality.status import DataQualitySeverity, DataQualityStatus
+from enterprise_fabric_framework.quality.rules import (
+    DataQualitySeverity,
+    FrozenQualityRule,
+    QualityFailureAction,
+)
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame
@@ -29,21 +33,9 @@ class QualityEvaluation:
     result: QualityRunResult
 
 
-class QualityFailureAction(StrEnum):
-    """Configured treatment for rows that do not satisfy a quality rule."""
-
-    REPORT = "REPORT"
-    QUARANTINE = "QUARANTINE"
-    FAIL = "FAIL"
-
-
 @dataclass(frozen=True, slots=True)
 class SparkSqlQualityRule:
-    """One Spark SQL predicate evaluated against every input row.
-
-    ``condition`` must evaluate to ``true`` for a row to pass. Null values are treated as
-    failures so a rule such as ``customer_id IS NOT NULL`` has explicit null semantics.
-    """
+    """One Spark SQL predicate that must evaluate to true for a row to pass."""
 
     rule_id: str
     condition: str
@@ -64,27 +56,15 @@ class SparkSqlQualityRule:
 
 
 class DataQualityEvaluator(ABC):
-    """Extension point for one source's DQ logic.
-
-    Implementations evaluate Spark DataFrames and return bounded evidence. They
-    do not write runtime tables or make pipeline-routing decisions.
-    """
+    """Reusable extension point that returns Spark data and bounded evidence only."""
 
     @abstractmethod
     def evaluate(self, dataframe: DataFrame, *, run_id: str) -> QualityEvaluation:
-        """Evaluate configured rules and return data plus JSON-ready evidence."""
-
         raise NotImplementedError
 
 
 class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
-    """Evaluate declarative quality rules without moving business rows to the driver.
-
-    ``REPORT`` retains failed rows and allows publication. ``QUARANTINE`` removes failed rows
-    from the publication candidate and returns them separately. ``FAIL`` makes the evaluation
-    unsuccessful, so a caller must not publish the candidate. Subclass ``DataQualityEvaluator``
-    for source-specific checks that cannot be expressed as Spark SQL predicates.
-    """
+    """Evaluate declarative rules without moving business rows to the driver."""
 
     def __init__(self, rules: Sequence[SparkSqlQualityRule]) -> None:
         self._rules = tuple(rules)
@@ -93,8 +73,6 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
             raise ValueError("quality rule IDs must be unique")
 
     def evaluate(self, dataframe: DataFrame, *, run_id: str) -> QualityEvaluation:
-        """Evaluate the configured rules and return only distributed Spark DataFrames."""
-
         from pyspark.sql import functions as functions
 
         failed_conditions = [
@@ -119,7 +97,11 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
                 functions.sum(functions.when(failed_condition, 1).otherwise(0)),
                 functions.lit(0),
             ).cast("long").alias(failure_alias)
-            for failed_condition, failure_alias in zip(failed_conditions, failure_aliases, strict=True)
+            for failed_condition, failure_alias in zip(
+                failed_conditions,
+                failure_aliases,
+                strict=True,
+            )
         )
         aggregate_columns.extend(
             (
@@ -137,7 +119,11 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
         rule_results = tuple(
             QualityRuleResult(
                 rule_id=rule.rule_id,
-                status="PASSED" if counts[failure_alias] == 0 else "FAILED",
+                status=(
+                    DataQualityStatus.PASSED
+                    if counts[failure_alias] == 0
+                    else DataQualityStatus.FAILED
+                ),
                 passed_rows=counts["evaluated_rows"] - counts[failure_alias],
                 failed_rows=counts[failure_alias],
                 evidence_ref=rule.evidence_ref,
@@ -157,11 +143,14 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
             valid_dataframe=dataframe.where(valid_condition),
             quarantine_dataframe=(
                 dataframe.where(quarantine_condition)
-                if any(rule.failure_action is QualityFailureAction.QUARANTINE for rule in self._rules)
+                if any(
+                    rule.failure_action is QualityFailureAction.QUARANTINE
+                    for rule in self._rules
+                )
                 else None
             ),
             result=QualityRunResult(
-                run_id=run_id,
+                pipeline_run_id=run_id,
                 overall_status=(
                     DataQualityStatus.FAILED
                     if failed_required_rule
@@ -177,8 +166,30 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
         )
 
 
+class NotNullDataQualityEvaluator(SparkSqlDataQualityEvaluator):
+    """Build the supported ``not_null@1`` rule from frozen typed rule rows."""
+
+    def __init__(self, rules: Sequence[FrozenQualityRule]) -> None:
+        spark_rules: list[SparkSqlQualityRule] = []
+        for rule in rules:
+            if rule.capability_ref != "not_null@1":
+                raise LookupError(f"unsupported quality-rule reference: {rule.capability_ref}")
+            escaped_columns = [f"`{column.replace('`', '``')}`" for column in rule.column_names]
+            condition = " AND ".join(f"{column} IS NOT NULL" for column in escaped_columns)
+            spark_rules.append(
+                SparkSqlQualityRule(
+                    rule_id=rule.rule_id,
+                    condition=condition,
+                    failure_action=QualityFailureAction(rule.failure_action.value),
+                    severity=DataQualitySeverity(rule.severity.value),
+                )
+            )
+        super().__init__(spark_rules)
+
+
 __all__ = [
     "DataQualityEvaluator",
+    "NotNullDataQualityEvaluator",
     "QualityEvaluation",
     "QualityFailureAction",
     "SparkSqlDataQualityEvaluator",

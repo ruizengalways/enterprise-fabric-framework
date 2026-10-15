@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+import json
+
+from pydantic import ValidationError
 
 from enterprise_fabric_framework.quality import (
     DataQualityEvaluator,
@@ -8,6 +11,7 @@ from enterprise_fabric_framework.quality import (
     DataQualityStatus,
     QualityFailureAction,
     QualityEvaluation,
+    QualityRuleResult,
     QualityRunResult,
     SparkSqlDataQualityEvaluator,
     SparkSqlQualityRule,
@@ -20,11 +24,43 @@ class _CustomEvaluator(DataQualityEvaluator):
         return QualityEvaluation(
             valid_dataframe=dataframe,
             quarantine_dataframe=None,
-            result=QualityRunResult(run_id=run_id, overall_status="PASSED", rule_results=()),
+            result=QualityRunResult(
+                pipeline_run_id=run_id,
+                overall_status=DataQualityStatus.PASSED,
+                rule_results=(),
+            ),
         )
 
 
 class DataQualityEvaluationTests(unittest.TestCase):
+    def test_quality_rule_result_keyword_contract_and_json_are_stable(self) -> None:
+        result = QualityRuleResult(
+            rule_id="customer-id-not-null",
+            status=DataQualityStatus.PASSED,
+            passed_rows=12,
+            failed_rows=0,
+        )
+
+        self.assertEqual(
+            json.loads(result.to_json()),
+            {
+                "schema_version": 1,
+                "rule_id": "customer-id-not-null",
+                "status": "PASSED",
+                "passed_rows": 12,
+                "failed_rows": 0,
+                "severity": "CRITICAL",
+                "evidence_ref": None,
+            },
+        )
+        with self.assertRaises(ValidationError):
+            QualityRuleResult(
+                rule_id="customer-id-not-null",
+                status=DataQualityStatus.PASSED,
+                passed_rows=-1,
+                failed_rows=0,
+            )
+
     def test_custom_evaluator_can_supply_layer_specific_behavior(self) -> None:
         dataframe = object()
 
@@ -42,8 +78,8 @@ class DataQualityEvaluationTests(unittest.TestCase):
     def test_quality_run_result_rejects_negative_bounded_counts(self) -> None:
         with self.assertRaisesRegex(ValueError, "accepted_rows"):
             QualityRunResult(
-                run_id="bronze-42",
-                overall_status="PASSED",
+                pipeline_run_id="pipeline-42",
+                overall_status=DataQualityStatus.PASSED,
                 rule_results=(),
                 accepted_rows=-1,
             )
@@ -69,12 +105,12 @@ class DataQualityEvaluationTests(unittest.TestCase):
 
     def test_quality_run_exposes_warning_and_critical_statuses(self) -> None:
         warning = QualityRunResult(
-            run_id="bronze-42",
+            pipeline_run_id="pipeline-42",
             overall_status=DataQualityStatus.WARNING,
             rule_results=(),
         )
         failed = QualityRunResult(
-            run_id="bronze-42",
+            pipeline_run_id="pipeline-42",
             overall_status=DataQualityStatus.FAILED,
             rule_results=(),
         )

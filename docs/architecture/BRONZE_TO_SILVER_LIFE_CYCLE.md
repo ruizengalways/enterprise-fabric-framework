@@ -7,12 +7,17 @@ source_of_truth_for:
   - silver-schema-versioning
   - silver-contract-migration
   - replace-publication
-last_reviewed: 2026-09-22
+last_reviewed: 2026-09-30
 ---
 
 # Silver lifecycle
 
 
+
+Silver control-plane preparation is implemented separately from this future data-processing
+lifecycle. It can check explicit upstream dependencies or prepare independently managed Bronze
+inputs; see [Control plane](CONTROL_PLANE.md#bronze-to-silver-configuration). Readiness does not
+imply publication or restrict input data to the checked Run.
 
 ## Silver load strategies
 
@@ -88,7 +93,7 @@ Routine REPLACE keeps the same compatible Silver contract. It MUST:
 
 Routine refresh does not create `v2`.
 
-Publication uses only a Fabric/Delta mechanism that has passed capability and concurrency UAT. If
+Publication uses only a Fabric/Delta mechanism that has passed implementation and concurrency UAT. If
 the platform cannot prove the required stable-target cutover semantics, the plan MUST fail rather
 than silently fall back to unsafe in-place overwrite. Failed candidates are retained for a bounded
 diagnostic TTL and removed by a separate idempotent cleanup process.
@@ -150,6 +155,6 @@ For every dataset:
 3. resolve a compatible source reader and writer when Spark capture is used;
 4. select Silver semantics from consumer needs, not source technology;
 5. declare identity, ordering, delete, late-data, schema, retention and replay policies;
-6. compile only registered compatible capabilities;
+6. compile only compatible implementations advertised by their owning resolvers;
 7. prove the combination with local Spark/Delta and required Fabric UAT; and
 8. preserve fidelity limitations in metadata and run evidence.

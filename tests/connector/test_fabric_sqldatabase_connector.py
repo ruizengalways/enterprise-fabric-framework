@@ -1,56 +1,67 @@
 from __future__ import annotations
 
-import unittest
-from typing import Any
+from enterprise_fabric_framework.connector import (
+    ConnectionHealthStatus,
+    FabricSqlDatabase,
+)
 
-from enterprise_fabric_framework.connector import FabricSqlDatabase
 
-
-class _Context:
+class _Cursor:
     def __init__(self) -> None:
-        self.entered = False
-        self.exited = False
+        self.executed: tuple[str, tuple[object, ...]] | None = None
+        self.closed = False
 
-    def __enter__(self) -> Any:
-        self.entered = True
-        return object()
+    def execute(self, statement: str, values: tuple[object, ...]) -> None:
+        self.executed = (statement, values)
 
-    def __exit__(self, *arguments: object) -> None:
-        self.exited = True
+    def fetchone(self) -> tuple[int]:
+        return (1,)
 
-
-class _Engine:
-    def __init__(self) -> None:
-        self.connection_context = _Context()
-        self.dispose_calls = 0
-
-    def connect(self) -> _Context:
-        return self.connection_context
-
-    def dispose(self) -> None:
-        self.dispose_calls += 1
+    def close(self) -> None:
+        self.closed = True
 
 
-class FabricSqlDatabaseTests(unittest.TestCase):
-    def test_new_session_opens_a_connection_context(self) -> None:
-        engine = _Engine()
-        database = FabricSqlDatabase.from_engine(engine)
+class _Connection:
+    def __init__(self, cursor: _Cursor | None = None) -> None:
+        self.cursor_value = cursor or _Cursor()
+        self.closed = False
 
-        with database.new_session():
-            pass
+    def cursor(self) -> _Cursor:
+        return self.cursor_value
 
-        self.assertTrue(engine.connection_context.entered)
-        self.assertTrue(engine.connection_context.exited)
-
-    def test_renew_and_close_dispose_the_connection_pool(self) -> None:
-        engine = _Engine()
-        database = FabricSqlDatabase.from_engine(engine)
-
-        database.renew()
-        database.close()
-
-        self.assertEqual(engine.dispose_calls, 2)
+    def close(self) -> None:
+        self.closed = True
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_connector_returns_the_raw_factory_connection() -> None:
+    connection = _Connection()
+    database = FabricSqlDatabase.from_connection_factory(lambda: connection)
+
+    assert database.connect() is connection
+
+
+def test_health_checks_and_closes_the_raw_connection() -> None:
+    connection = _Connection()
+    database = FabricSqlDatabase.from_connection_factory(lambda: connection)
+
+    health = database.health()
+
+    assert health.status is ConnectionHealthStatus.HEALTHY
+    assert connection.cursor_value.executed == ("SELECT 1 AS healthy", ())
+    assert connection.cursor_value.closed
+    assert connection.closed
+
+
+def test_health_returns_bounded_failure_evidence() -> None:
+    class FailingCursor(_Cursor):
+        def execute(self, statement: str, values: tuple[object, ...]) -> None:
+            raise RuntimeError("secret-bearing driver detail")
+
+    connection = _Connection(FailingCursor())
+
+    health = FabricSqlDatabase.from_connection_factory(lambda: connection).health()
+
+    assert health.status is ConnectionHealthStatus.UNHEALTHY
+    assert health.detail == "RuntimeError"
+    assert connection.cursor_value.closed
+    assert connection.closed

@@ -9,6 +9,14 @@ Source-to-Bronze and Bronze-to-Silver work.
 
 ## Contracts
 
+The `quality` package owns its frozen rule, severity, action, status, violation, and result
+contracts. Producer and future consumer plans compose those same types; they are not producer
+contracts and are not re-exported from the common `contracts` package.
+
+The package publishes `SUPPORTED_QUALITY_RULE_REFS` for discovery. The default
+`QualityEvaluatorResolver` supports `not_null@1` and translates its frozen rules into the executable
+evaluator. A new released quality rule is added here, not to a global registry.
+
 `DataQualityEvaluator` is the extension point for complex source- or domain-specific checks. Its
 `evaluate(dataframe, run_id=...)` method returns `QualityEvaluation`:
 
@@ -27,17 +35,15 @@ to `true`, a `QualityFailureAction`, and a severity:
 | `QUARANTINE` | removes failed rows | warning when rows fail |
 | `FAIL` | removes failed rows | fails |
 
-`FAIL` requires `CRITICAL` severity and produces a failed table delivery. `WARNING` rules use
-`REPORT` or supported `QUARANTINE` behavior; they record a warning but do not block another table
-in the parent execution group. Null predicate results are failures. A caller must not publish a
-failed evaluation. A caller that
-receives quarantined rows must write them to a configured quarantine sink before it can regard the
-delivery as successful; the controlled Bronze example deliberately fails instead of silently
-discarding them.
+`FAIL` requires `CRITICAL` severity and produces a failed table delivery. Null predicate results are
+failures. A caller must not publish a failed evaluation. Quarantine remains part of the reusable
+layer-neutral contract for a future consumer with an explicit sink, but the current Bronze plan
+contract permits only `REPORT` and `FAIL`; the producer also rejects any custom evaluator that
+returns quarantined rows.
 
 ## Custom evaluation
 
 Subclass `DataQualityEvaluator` when a rule needs joins, reference data, schema-aware checks, or a
-source-specific Spark algorithm. Implementations perform their transformations and aggregates in
-Spark/Delta, then return a `QualityEvaluation` with bounded `QualityRunResult` evidence. They can
-be injected into either producer or consumer runtime without a layer-specific subclass.
+source-specific Spark algorithm. Extend or replace `QualityEvaluatorResolver` to advertise its
+stable reference in released code. Implementations perform transformations and aggregates in
+Spark/Delta, then return a `QualityEvaluation` with bounded `QualityRunResult` evidence.

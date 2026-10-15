@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from enterprise_fabric_framework.control_plane import ControlPlanePort
-from enterprise_fabric_framework.contracts import RunResult, SilverRunRequest
-from enterprise_fabric_framework.producer.planning import CapabilityRegistry
+from enterprise_fabric_framework.consumer.delivery import SilverRunRequest
+from enterprise_fabric_framework.contracts import RunResult
 
 
 @dataclass(frozen=True, slots=True)
 class ConsumerRuntimeDependencies:
-    control_plane: ControlPlanePort
-    registry: CapabilityRegistry
+    """Deferred bindings; concrete Silver control contracts are outside this milestone."""
+
+    control_plane: object
 
 
 class ConsumerRuntime:

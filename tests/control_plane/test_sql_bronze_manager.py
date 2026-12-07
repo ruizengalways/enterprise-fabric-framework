@@ -27,7 +27,6 @@ from enterprise_fabric_framework.producer_api import (
     ProducerRunResult,
     SourceBoundary,
     SourceBoundaryConflictError,
-    SourceCaptureMode,
     SourceCursor,
 )
 from enterprise_fabric_framework.schema import SchemaValidationStatus
@@ -196,15 +195,13 @@ class _Database:
         self.plan = execution_template()
         self.configuration_row = {
             "source_to_bronze_config_id": self.plan.source_to_bronze_config_id,
-            "dataset_id": self.plan.dataset_id,
             "contract_version": self.plan.contract_version,
-            "source_reader_name": self.plan.source_reader_name,
+            "source_reader": self.plan.source_reader,
             "bronze_writer_ref": self.plan.bronze_writer_ref,
-            "source_object_ref": self.plan.source_object_ref,
+            "source_ref": self.plan.source_ref,
             "bronze_relation_ref": self.plan.bronze_relation_ref,
-            "capture_mode": self.plan.capture_mode.value,
+            "read_mode": self.plan.read_mode,
             "capture_method_ref": self.plan.capture_method_ref,
-            "bronze_representation": self.plan.bronze_representation.value,
             "schema_ref": self.plan.schema_policy.schema_ref,
             "schema_mode": self.plan.schema_policy.mode.value,
             "schema_columns_json": json.dumps(
@@ -241,9 +238,9 @@ class _Database:
 
 
 def _configure_watermark(database: _Database) -> None:
-    database.plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    database.plan = execution_template(read_mode="WATERMARK")
     database.configuration_row.update(
-        capture_mode=SourceCaptureMode.WATERMARK.value,
+        read_mode="WATERMARK",
         capture_method_ref="watermark@1",
         watermark_column=database.plan.watermark_column,
         watermark_initial_value="2026-01-01T00:00:00Z",
@@ -388,8 +385,7 @@ def test_two_configurations_share_one_pipeline_run_and_have_distinct_execution_k
     orders = dict(database.configuration_row)
     orders.update(
         source_to_bronze_config_id="producer-102",
-        dataset_id="crm_order",
-        source_object_ref="share.crm.orders",
+        source_ref="share.crm.orders",
         bronze_relation_ref="bronze.crm_orders_v1",
     )
     database.configuration_rows = [database.configuration_row, orders]
@@ -406,7 +402,7 @@ def test_two_configurations_share_one_pipeline_run_and_have_distinct_execution_k
         (prepared.pipeline_run_id, "producer-101"),
         (prepared.pipeline_run_id, "producer-102"),
     }
-    assert [item.execution_spec.source_object_ref for item in prepared.executions] == [
+    assert [item.execution_spec.source_ref for item in prepared.executions] == [
         "share.crm.customer",
         "share.crm.orders",
     ]
@@ -416,7 +412,7 @@ def test_two_configurations_share_one_pipeline_run_and_have_distinct_execution_k
         for statement, values in database.calls
         if statement == database.statements.allocate_execution_group.replace(":payload_json", "?")
     )
-    assert {item["capture_mode"] for item in allocation_payload["executions"]} == {"FULL"}
+    assert {item["read_mode"] for item in allocation_payload["executions"]} == {"FULL"}
 
 
 def test_two_table_public_runtime_isolates_failure_and_all_execution_evidence() -> None:
@@ -424,8 +420,7 @@ def test_two_table_public_runtime_isolates_failure_and_all_execution_evidence() 
     orders = dict(database.configuration_row)
     orders.update(
         source_to_bronze_config_id="producer-102",
-        dataset_id="crm_order",
-        source_object_ref="share.crm.orders",
+        source_ref="share.crm.orders",
         bronze_relation_ref="bronze.crm_orders_v1",
         schema_ref="schema.crm_order@1",
     )
@@ -444,12 +439,12 @@ def test_two_table_public_runtime_isolates_failure_and_all_execution_evidence() 
     resolvers.schema = FailOrdersSchema(database.plan)
 
     class GroupCapture(CaptureMethod):
-        capture_mode = SourceCaptureMode.FULL
+        capture_mode = "FULL"
 
         def build_boundary(self, spec, cursor, run_started_at):
             return SourceBoundary(
                 source_version=17,
-                source_boundary_ref=f"source://{spec.source_object_ref}#17",
+                source_boundary_ref=f"source://{spec.source_ref}#17",
             )
 
     runtime = _runtime(
@@ -551,18 +546,18 @@ def test_snapshot_is_optional_and_when_enabled_contains_the_prepared_configurati
     assert len(database.saved_snapshots) == 1
     persisted = database.saved_snapshots[0]
     assert persisted == json.loads(saved.configuration_snapshot_json)
-    assert persisted["executions"][0]["execution_spec"]["source_object_ref"] == "share.crm.customer"
+    assert persisted["executions"][0]["execution_spec"]["source_ref"] == "share.crm.customer"
 
 
 def test_second_preparation_reads_current_configuration_changes() -> None:
     database = _Database()
     manager = SqlBronzeControlPlaneManager(database.connect)
     first = _prepare_group(manager, "crm_daily", verbose=False, save_snapshot=False)
-    database.configuration_row["source_object_ref"] = "share.crm.customer_v2"
+    database.configuration_row["source_ref"] = "share.crm.customer_v2"
     second = _prepare_group(manager, "crm_daily", verbose=False, save_snapshot=False)
 
-    assert first.executions[0].execution_spec.source_object_ref == "share.crm.customer"
-    assert second.executions[0].execution_spec.source_object_ref == "share.crm.customer_v2"
+    assert first.executions[0].execution_spec.source_ref == "share.crm.customer"
+    assert second.executions[0].execution_spec.source_ref == "share.crm.customer_v2"
 
 
 def test_snapshot_disabled_preparation_executes_full_group_lifecycle() -> None:
@@ -596,7 +591,7 @@ def test_snapshot_disabled_preparation_executes_full_group_lifecycle() -> None:
 
 def test_two_prepared_watermark_runs_load_cursor_under_lease_in_execution_order() -> None:
     class CursorCapture(CaptureMethod):
-        capture_mode = SourceCaptureMode.WATERMARK
+        capture_mode = "WATERMARK"
 
         def build_boundary(self, spec, cursor, run_started_at):
             lower = int(cursor.cursor_payload.get("watermark", 0))
@@ -608,7 +603,7 @@ def test_two_prepared_watermark_runs_load_cursor_under_lease_in_execution_order(
             )
 
     database = _Database()
-    database.configuration_row["capture_mode"] = "WATERMARK"
+    database.configuration_row["read_mode"] = "WATERMARK"
     database.configuration_row["capture_method_ref"] = "watermark@1"
     database.configuration_row["watermark_column"] = "modified_at"
     database.configuration_row["watermark_initial_value"] = "2026-01-01T00:00:00Z"
@@ -736,8 +731,7 @@ def test_control_table_selects_different_capture_algorithms_for_two_watermark_ta
     orders = {
         **database.configuration_row,
         "source_to_bronze_config_id": "producer-102",
-        "dataset_id": "crm_orders",
-        "source_object_ref": "share.crm.orders",
+        "source_ref": "share.crm.orders",
         "bronze_relation_ref": "bronze.crm_orders",
         "capture_method_ref": "watermark_double@1",
     }
@@ -811,14 +805,14 @@ def test_execution_allocation_does_not_query_or_allocate_transaction_sequences()
     statements = default_bronze_sql()
     statement = statements.allocate_execution_group
 
-    assert "WITH (UPDLOCK, HOLDLOCK)" in statement
-    assert "capture_mode" in statement
+    assert "metadata." not in statement
+    assert "read_mode" in statement
     assert "delivery_sequence" not in statement
     assert "cursor_schema_ref" not in statements.load_execution_group_configuration
     assert "fencing validation" in statements.load_source_cursor.lower()
     assert "source_boundary_cursor_row_version" in statements.record_source_boundary
-    assert "capture_mode=N'WATERMARK'" in statements.advance_source_cursor
-    assert "capture_mode=N'FULL'" in statements.record_bronze_run_result
+    assert "read_mode=N'WATERMARK'" in statements.advance_source_cursor
+    assert "read_mode=N'FULL'" in statements.record_bronze_run_result
     assert "bronze_manifest" in statements.record_bronze_run_result
     assert "bronze_reconciliation_result" in statements.record_bronze_run_result
 
@@ -836,10 +830,10 @@ def test_configuration_without_declared_schema_columns_fails_preparation() -> No
 @pytest.mark.parametrize(
     ("field_name", "invalid_value"),
     [
-        ("capture_mode", "CDC"),
+        ("read_mode", "CDC"),
         ("quality_rules_json", "{"),
         ("capture_method_ref", "watermark@1"),
-        ("capture_method_ref", "unversioned"),
+        ("capture_method_ref", "malformed method"),
         ("capture_method_ref", None),
     ],
 )
@@ -878,16 +872,16 @@ def test_clean_install_ddl_matches_current_execution_contract() -> None:
         "002_bronze_schema_evidence.sql",
         "003_silver_preparation.sql",
     ]
-    assert source_config.count("capture_mode nvarchar(32) NOT NULL") == 1
-    assert "CK_stb_capture CHECK (capture_mode IN (N'FULL', N'WATERMARK'))" in clean_schema
-    assert "source_object_ref nvarchar(512) NOT NULL" in source_config
+    assert source_config.count("read_mode nvarchar(32) NOT NULL") == 1
+    assert "CK_stb_read_mode CHECK (read_mode IN (N'FULL', N'WATERMARK'))" in clean_schema
+    assert "source_ref nvarchar(512) NOT NULL" in source_config
     assert "bronze_relation_ref nvarchar(512) NOT NULL" in source_config
     assert "pipeline_run_id nvarchar(128) NOT NULL" in bronze_run
     assert "source_to_bronze_config_id nvarchar(128) NOT NULL" in bronze_run
-    assert "source_object_ref nvarchar(512) NOT NULL" in bronze_run
+    assert "source_ref nvarchar(512) NOT NULL" in bronze_run
     assert "bronze_relation_ref nvarchar(512) NOT NULL" in bronze_run
-    assert "capture_mode nvarchar(32) NOT NULL" in bronze_run
-    assert "CK_bronze_capture_mode CHECK (capture_mode IN (N'FULL', N'WATERMARK'))" in bronze_run
+    assert "read_mode nvarchar(32) NOT NULL" in bronze_run
+    assert "CK_bronze_read_mode CHECK (read_mode IN (N'FULL', N'WATERMARK'))" in bronze_run
     assert "PRIMARY KEY (pipeline_run_id, source_to_bronze_config_id)" in bronze_run
     assert "FK_bronze_pipeline FOREIGN KEY (pipeline_run_id)" in bronze_run
     assert "FK_bronze_config" not in bronze_run
@@ -1153,7 +1147,7 @@ def test_sql_lease_reports_all_missing_fields_together() -> None:
 @pytest.mark.parametrize("value", [None, "", " \t"])
 def test_invalid_current_configuration_row_fails_preparation(value) -> None:
     database = _Database()
-    database.configuration_row["source_reader_name"] = value
+    database.configuration_row["source_reader"] = value
     manager = SqlBronzeControlPlaneManager(database.connect)
 
     with pytest.raises(ValidationError):
@@ -1162,7 +1156,7 @@ def test_invalid_current_configuration_row_fails_preparation(value) -> None:
 
 def test_unknown_reader_name_fails_preparation_before_persistent_allocation():
     database = _Database()
-    database.configuration_row["source_reader_name"] = "unregistered"
+    database.configuration_row["source_reader"] = "unregistered"
     manager = SqlBronzeControlPlaneManager(database.connect)
     with pytest.raises(ValueError, match="source reader 'unregistered' is not registered"):
         _prepare_group(manager,

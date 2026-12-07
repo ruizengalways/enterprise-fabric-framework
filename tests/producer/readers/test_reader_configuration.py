@@ -5,9 +5,6 @@ import pytest
 from enterprise_fabric_framework.producer.readers import (
     DeltaSharingReader,
     JdbcReader,
-    SourceCaptureMode,
-    SourceReadPlan,
-    SourceReadRequest,
 )
 
 
@@ -20,11 +17,7 @@ def test_configured_jdbc_reader_preserves_password(password):
     reader = JdbcReader(
         spark, url="jdbc:test", username="user", password=password, options={"driver": "sqlserver"}
     )
-    result = reader.read(
-        SourceReadRequest.for_snapshot(
-            SourceReadPlan(source_object="dbo.customer", capture_mode=SourceCaptureMode.FULL),
-        )
-    )
+    result = reader.read("FULL", table_name="dbo.customer")
     assert result.dataframe is spark.read.load.return_value
     spark.read.options.assert_called_once_with(driver="sqlserver", user="user", password=password)
 

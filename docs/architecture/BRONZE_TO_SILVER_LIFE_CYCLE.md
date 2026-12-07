@@ -2,7 +2,7 @@
 id: architecture.silver-lifecycle
 status: current
 source_of_truth_for:
-  - structured-streaming-consumption
+  - bounded-silver-consumption
   - silver-load-strategies
   - silver-schema-versioning
   - silver-contract-migration
@@ -14,9 +14,9 @@ last_reviewed: 2026-09-30
 
 
 
-Silver control-plane preparation is implemented separately from this future data-processing
+Silver control-plane preparation is implemented separately from this future batch processing
 lifecycle. It can check explicit upstream dependencies or prepare independently managed Bronze
-inputs; see [Control plane](CONTROL_PLANE.md#bronze-to-silver-configuration). Readiness does not
+inputs; see [Control plane](BRONZE_TO_SILVER_CONTROL_PLANE.md#bronze-to-silver-configuration). Readiness does not
 imply publication or restrict input data to the checked Run.
 
 ## Silver load strategies
@@ -40,13 +40,13 @@ authoritative history at an explicit boundary and MUST NOT collect affected keys
 Append-only Bronze does not imply Silver APPEND. Bronze retains source evidence; Silver strategy
 describes consumer-facing mutation.
 
-## Consumer identity, ordering, and checkpoints
+## Consumer identity, ordering, and progress
 
 - Entity key, event identity and source cursor are distinct roles even when mapped to one column.
 - Timestamp alone is not deterministic when ties are possible. A stable sequence, log position or
   event identity MUST break ties, or an explicit conflict policy MUST apply.
-- Silver progress and query state follow the Spark checkpoint ownership contract in
-  [Source-to-Bronze configuration](CONTROL_PLANE.md#source-to-bronze-configuration).
+- Each Silver batch Run processes a bounded selection from Bronze. Each consumer owns its
+  progress independently of the producer and other consumers.
 
 ## Deletes, late data, and Silver schema
 
@@ -63,11 +63,11 @@ Unrestricted retroactive correction is unsupported. One-current-row and non-over
 invariants always apply.
 
 Silver schema policy is always `STRICT`. Any Silver schema change, including an additive nullable
-column, requires a new Silver contract version, target relation and checkpoint. The new version is
-validated before consumers migrate; executors MUST NOT evolve an existing Silver version in place.
+column, requires a new Silver contract version, target relation and independent progress. The new
+version is validated before consumers migrate; executors MUST NOT evolve an existing Silver version in place.
 Breaking Bronze grain, key, type meaning or semantics require a new Source-to-Bronze contract
 version or explicit quarantine/failure. Bronze schema rules are defined in
-[Source-to-Bronze lifecycle](SOURCE_TO_BRONZE_LIFE_CYCLE.md#bronze-schema-lifecycle).
+[schema management](../components/schema-management.md).
 
 ## Common enterprise mappings
 
@@ -119,7 +119,7 @@ source -> Bronze v1 -> Silver v1 -> existing consumers
       -> Bronze v2 -> Silver v2 -> validation -> migrated consumers
 ```
 
-Each Silver version has its own target and Structured Streaming checkpoint and independently
+Each Silver version has its own target and progress and independently
 consumes the shared append-only Bronze relation. The framework MUST NOT require matching progress,
 paired runs or capture fan-out coordination. v2 may legitimately differ from v1 because it corrects
 the contract. Operators MAY choose an explicit cutoff date for comparison, declaring its column,
@@ -137,11 +137,9 @@ Lifecycle MAY expose `BUILDING`, `READY_FOR_CONSUMER_VALIDATION`, `ACTIVE`, `DEP
 `RETIRED`, but a successful Spark run alone MUST NOT mark v2 active without required domain
 acceptance.
 
-v1 Silver processing may stop after registered consumers migrate or accept retirement. Its
-checkpoint MAY be deleted as part of permanent decommissioning under the lifecycle rules in
-[Source-to-Bronze configuration](CONTROL_PLANE.md#source-to-bronze-configuration). Shared Bronze
-ingestion remains active while another consumer needs it. Data deletion is a separate cleanup
-operation. The framework SHOULD retire v1 rather than overwrite it with v2 semantics.
+v1 Silver processing may stop after registered consumers migrate or accept retirement. Shared
+Bronze ingestion remains active while another consumer needs it. Data deletion is a separate
+cleanup operation. The framework SHOULD retire v1 and publish the new semantics under v2.
 
 A shallow clone MAY accelerate short-lived validation, but its source files remain dependencies;
 source VACUUM is prohibited until the clone is removed or made independent.

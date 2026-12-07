@@ -1,0 +1,2 @@
+FROM mcr.microsoft.com/mssql/server:2022-latest
+ENV MSSQL_PID=Developer

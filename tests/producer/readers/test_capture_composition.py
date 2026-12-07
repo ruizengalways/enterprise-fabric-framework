@@ -26,13 +26,13 @@ def test_same_capture_policy_composes_with_both_real_readers(monkeypatch, connec
     spark = _SparkSession(dataframe)
     if connection == "jdbc":
         reader = JdbcReader(spark, url="jdbc:test", username="user", password="secret")
-        spec = watermark_spec(source_object_ref="crm.customer", source_reader_name="crm_jdbc")
+        spec = watermark_spec(source_ref="crm.customer", source_reader="crm_jdbc")
     else:
         reader = DeltaSharingReader(spark, profile_path="/runtime/profile.share")
         spec = watermark_spec()
 
     boundary = WatermarkCapture().build_boundary(spec, SourceCursor(), START)
-    boundary = reader.prepare_boundary(spec.source_object_ref, boundary)
+    boundary = reader.prepare_boundary(spec.source_ref, boundary)
     result = reader.read(_source_read_request(spec.model_copy(update={"boundary": boundary})))
 
     assert result.dataframe is dataframe

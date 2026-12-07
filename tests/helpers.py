@@ -3,11 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from enterprise_fabric_framework.producer_api import (
-    BronzeRepresentation,
     PreparedBronzeExecution,
     ProducerExecutionSpec,
     SourceBoundary,
-    SourceCaptureMode,
 )
 from enterprise_fabric_framework.quality import FrozenQualityRule
 from enterprise_fabric_framework.reconciliation import FrozenReconciliationRule
@@ -18,20 +16,18 @@ from enterprise_fabric_framework.schema import (
 )
 
 
-def execution_template(*, capture_mode: SourceCaptureMode = SourceCaptureMode.FULL):
-    watermark = capture_mode is SourceCaptureMode.WATERMARK
+def execution_template(*, read_mode: str = "FULL"):
+    watermark = read_mode == "WATERMARK"
     return SimpleNamespace(
         pipeline_run_id="pipeline-42",
         source_to_bronze_config_id="producer-101",
-        dataset_id="crm_customer",
         contract_version=1,
-        source_reader_name="partner_share",
+        source_reader="partner_share",
         bronze_writer_ref="delta_event_log@1",
-        source_object_ref="share.crm.customer",
+        source_ref="share.crm.customer",
         bronze_relation_ref="bronze.crm_customer_v1",
-        capture_mode=capture_mode,
+        read_mode=read_mode,
         capture_method_ref="watermark@1" if watermark else "full@1",
-        bronze_representation=BronzeRepresentation.EVENT_LOG,
         watermark_column="modified_at" if watermark else None,
         boundary=SourceBoundary(
             source_version=17,
@@ -73,13 +69,12 @@ def prepared_execution(plan) -> PreparedBronzeExecution:
         pipeline_run_id=plan.pipeline_run_id,
         source_to_bronze_config_id=plan.source_to_bronze_config_id,
         execution_spec=ProducerExecutionSpec(
-            source_reader_name=plan.source_reader_name,
+            source_reader=plan.source_reader,
             bronze_writer_ref=plan.bronze_writer_ref,
-            source_object_ref=plan.source_object_ref,
+            source_ref=plan.source_ref,
             bronze_relation_ref=plan.bronze_relation_ref,
-            capture_mode=plan.capture_mode,
+            read_mode=plan.read_mode,
             capture_method_ref=plan.capture_method_ref,
-            bronze_representation=plan.bronze_representation,
             watermark_column=plan.watermark_column,
             boundary=plan.boundary,
             schema_policy=plan.schema_policy,

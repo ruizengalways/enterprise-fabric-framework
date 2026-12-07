@@ -3,7 +3,7 @@ id: architecture.source-to-bronze-lifecycle
 status: current
 source_of_truth_for:
   - source-facts
-  - bounded-and-streaming-ingress
+  - bounded-ingress
   - capture-semantics
   - bronze-representations
   - bronze-schema-evolution

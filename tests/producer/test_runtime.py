@@ -12,13 +12,7 @@ from enterprise_fabric_framework.producer.capture import (
     DefaultCaptureMethodResolver,
     WatermarkCapture,
 )
-from enterprise_fabric_framework.producer.readers import (
-    SourceReader,
-    SourceReadResult,
-)
-from enterprise_fabric_framework.producer.readers import (
-    SourceReadEvidence as InternalSourceReadEvidence,
-)
+from enterprise_fabric_framework.producer.readers import SourceReader
 from functools import partial
 
 from enterprise_fabric_framework.orchestration import (
@@ -29,7 +23,6 @@ from enterprise_fabric_framework.producer_api import (
     CommitEvidenceStatus,
     ManifestCompletionState,
     ProducerRunResult,
-    SourceCaptureMode,
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     SourceCursor,
@@ -83,23 +76,18 @@ class _DataFrame:
 
 
 class _Reader(SourceReader):
+    supported_capture_modes = {"full": "read_rows", "watermark": "read_rows"}
+
     def __init__(self, dataframe: _DataFrame, plan) -> None:
         self._dataframe = dataframe
         self._plan = plan
-        self.request = None
+        self.read_args = None
         self.read_count = 0
 
-    def read(self, request):
+    def read_rows(self, **args):
         self.read_count += 1
-        self.request = request
-        return SourceReadResult(
-            dataframe=self._dataframe,
-            evidence=InternalSourceReadEvidence(
-                source_object=request.plan.source_object,
-                capture_mode=request.plan.capture_mode,
-                boundary=request.boundary,
-            ),
-        )
+        self.read_args = args
+        return self._dataframe
 
 
 class _SchemaValidator(SchemaValidator):
@@ -420,8 +408,8 @@ def test_runtime_runs_the_full_capture_success_path_without_cursor_state() -> No
     assert result.source_read == SourceReadEvidence(
         pipeline_run_id="pipeline-42",
         source_to_bronze_config_id="producer-101",
-        source_object_ref="share.crm.customer",
-        capture_mode=SourceCaptureMode.FULL,
+        source_ref="share.crm.customer",
+        capture_mode="FULL",
         boundary=plan.boundary,
         selected_rows=12,
     )
@@ -459,7 +447,7 @@ def test_invalid_worker_id_is_rejected_before_claim_or_state_mutation(worker_id)
 
 
 def test_runtime_watermark_capture_loads_and_advances_cursor() -> None:
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = _Manager(plan)
     result = _runtime(manager, _Resolvers(plan, _DataFrame(), manager.events)).run_execution(
         prepared_execution(plan), worker_id="worker-1"
@@ -789,14 +777,14 @@ def test_invalid_lease_fencing_blocks_append_and_cursor_advance() -> None:
             if self.validation_count == 2:
                 raise RuntimeError("stale fencing token")
 
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = InvalidFenceManager(plan)
     resolvers = _Resolvers(plan, _DataFrame(), manager.events)
     result = _runtime(manager, resolvers).run_execution(prepared_execution(plan), worker_id="worker-1")
 
     assert result.status is BronzeRunStatus.FAILED
     assert result.error is not None and result.error.stage == "VALIDATE_FENCING"
-    assert resolvers.source_reader.request is not None
+    assert resolvers.source_reader.read_args is not None
     assert resolvers.writer.writer.requests == []
     assert "manifest" not in manager.events
     assert "cursor" not in manager.events
@@ -819,7 +807,7 @@ def test_lease_loss_during_count_or_metadata_preparation_blocks_append(loss_stag
                 self.lost = True
             return super().build_commit_metadata(execution)
 
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = LeaseLostDuringPreparation(plan)
     manager._commit_metadata_enabled = True
     dataframe = _DataFrame(on_count=lambda: setattr(manager, "lost", True))
@@ -869,7 +857,7 @@ def test_lease_loss_after_publication_is_not_deferred_or_retryable() -> None:
             if self.validation_count == 3:
                 raise LeaseConflictError("lease replaced after append")
 
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = LeaseLostManager(plan)
     resolvers = _Resolvers(plan, _DataFrame(), manager.events)
     result = _runtime(manager, resolvers).run_execution(prepared_execution(plan), worker_id="worker-1")
@@ -914,14 +902,14 @@ def test_lease_conflict_returns_deferred_without_reading() -> None:
 
     assert result.status is BronzeRunStatus.DEFERRED
     assert result.error is not None and result.error.code == "LEASE_CONFLICT"
-    assert resolvers.source_reader.request is None
+    assert resolvers.source_reader.read_args is None
     assert manager.events == [
         "resolve-writer", "resolve-quality", "resolve-reconciliation", "claim", "terminal",
     ]
 
 
 def test_cursor_compare_and_swap_failure_is_sanitized() -> None:
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
 
     class Manager(_Manager):
         def advance_source_cursor(
@@ -947,7 +935,7 @@ def test_unsupported_capability_fails_before_claim_or_resolution() -> None:
     execution = execution.model_copy(
         update={
             "execution_spec": execution.execution_spec.model_copy(
-                update={"source_reader_name": "unregistered"}
+                update={"source_reader": "unregistered"}
             )
         }
     )
@@ -969,11 +957,11 @@ def test_unsupported_capability_fails_before_claim_or_resolution() -> None:
 
 
 def test_source_read_failure_is_retryable_and_releases_the_lease() -> None:
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = _Manager(plan)
     resolvers = _Resolvers(plan, _DataFrame(), manager.events)
 
-    def failed_read(request):
+    def failed_read(mode, **args):
         raise ConnectionError("source is unavailable")
 
     resolvers.source_reader.read = failed_read
@@ -996,7 +984,7 @@ def test_named_reader_instance_is_reused_for_multiple_tables():
         update={
             "execution_spec": second.execution_spec.model_copy(
                 update={
-                    "source_object_ref": "share.crm.orders",
+                    "source_ref": "share.crm.orders",
                     "boundary": None,
                 }
             )
@@ -1005,12 +993,12 @@ def test_named_reader_instance_is_reused_for_multiple_tables():
     assert runtime.run_execution(first, worker_id="worker-1").status is BronzeRunStatus.SUCCEEDED
     assert runtime.run_execution(second, worker_id="worker-1").status is BronzeRunStatus.SUCCEEDED
     assert resolvers.source_reader.read_count == 2
-    assert resolvers.source_reader.request.plan.source_object == "share.crm.orders"
+    assert resolvers.source_reader.read_args["table_name"] == "share.crm.orders"
 
 
 @pytest.mark.parametrize("failure", ["metadata_unavailable", "changed_interval"])
 def test_reader_boundary_preparation_failure_prevents_read_and_append(failure) -> None:
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = _Manager(plan)
     resolvers = _Resolvers(plan, _DataFrame(), manager.events)
 
@@ -1023,7 +1011,7 @@ def test_reader_boundary_preparation_failure_prevents_read_and_append(failure) -
     result = _runtime(manager, resolvers).run_execution(prepared_execution(plan), worker_id="worker-1")
     assert result.status is BronzeRunStatus.FAILED
     assert result.error.stage == "RESOLVE_BOUNDARY"
-    assert resolvers.source_reader.request is None
+    assert resolvers.source_reader.read_args is None
     assert resolvers.writer.writer.requests == []
     assert manager.events[-2:] == ["release", "terminal"]
 
@@ -1031,7 +1019,7 @@ def test_reader_boundary_preparation_failure_prevents_read_and_append(failure) -
 def test_outer_runner_renews_during_blocked_read_and_blocks_write_after_heartbeat_failure():
     import threading
 
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     manager = _Manager(plan)
     resolvers = _Resolvers(plan, _DataFrame(), manager.events)
     failed_renewal = threading.Event()
@@ -1047,9 +1035,9 @@ def test_outer_runner_renews_during_blocked_read_and_blocks_write_after_heartbea
     manager.renew_leases = renew
     original_read = resolvers.source_reader.read
 
-    def blocked_read(request):
+    def blocked_read(mode, **args):
         assert failed_renewal.wait(timeout=1), "heartbeat did not run during the source read"
-        return original_read(request)
+        return original_read(mode, **args)
 
     resolvers.source_reader.read = blocked_read
     runner = _runtime(manager, resolvers)

@@ -5,12 +5,10 @@ Read these documents in order before changing architecture or runtime behavior:
 1. [Usage model](USAGE_MODEL.md) — supported use cases and repository boundary.
 2. [System architecture](architecture/SYSTEM.md) — components and dependency rules.
 3. [Source-to-Bronze pipeline](architecture/SOURCE_TO_BRONZE_PIPELINE.md) — current runtime.
-4. [Control plane](architecture/CONTROL_PLANE.md) — canonical table/field dictionary, allowed
-   values, relationships, clean-database setup, prepared executions, and SQL API; deferred contracts are
-   explicitly marked.
+4. [Source-to-Bronze control plane](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md) — selection, SQL backends, lifecycle state and table dictionary.
 5. [Source-to-Bronze lifecycle](architecture/SOURCE_TO_BRONZE_LIFE_CYCLE.md) — data semantics.
-6. [Bronze-to-Silver lifecycle](architecture/BRONZE_TO_SILVER_LIFE_CYCLE.md) — future consumer
-   processing contract; preparation is documented in Control plane, data execution remains deferred.
+6. [Bronze-to-Silver control plane](architecture/BRONZE_TO_SILVER_CONTROL_PLANE.md) and
+   [lifecycle](architecture/BRONZE_TO_SILVER_LIFE_CYCLE.md) — current preparation and future processing.
 7. [Testing](architecture/TESTING.md) and [Fabric UAT](operations/FABRIC_UAT.md).
 
 Deployment adaptation:

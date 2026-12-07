@@ -1,0 +1,43 @@
+name: efb-source-tests
+
+services:
+  runner:
+    image: efb-source-tests:local
+    build:
+      context: ../../..
+      dockerfile: scripts/dev/Spark.Dockerfile
+    init: true
+    user: "${SOURCE_TEST_UID:-1000}:${SOURCE_TEST_GID:-1000}"
+    entrypoint: ["python", "/suite/run.py"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      TZ: Australia/Sydney
+      PYSPARK_SUBMIT_ARGS: pyspark-shell
+      PYTHONPATH: /repo-src
+      SOURCE_TEST_DELTA_PROFILE: ${SOURCE_TEST_DELTA_PROFILE:-}
+      SOURCE_TEST_POSTGRES_JDBC_URL: ${SOURCE_TEST_POSTGRES_JDBC_URL:-}
+      SOURCE_TEST_POSTGRES_USER: ${SOURCE_TEST_POSTGRES_USER:-}
+      SOURCE_TEST_POSTGRES_PASSWORD: ${SOURCE_TEST_POSTGRES_PASSWORD:-}
+      SOURCE_TEST_API_URL: ${SOURCE_TEST_API_URL:-}
+    volumes:
+      - .:/suite:ro
+      - ../../../src:/repo-src:ro
+      - ./runs:/evidence
+
+  postgres:
+    image: postgres:18.7-alpine3.24
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: source_fixture
+      POSTGRES_USER: source_test
+      POSTGRES_PASSWORD: source_test_local_only
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-d", "source_fixture", "-U", "source_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres-data:

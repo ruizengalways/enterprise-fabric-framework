@@ -5,12 +5,12 @@ from datetime import datetime
 from hashlib import sha256
 
 from enterprise_fabric_framework.contracts import canonical_json
-from enterprise_fabric_framework.producer_api import (
-    ProducerExecutionSpec,
+from enterprise_fabric_framework.producer.contracts import (
     SourceBoundary,
-    SourceCaptureMode,
+    CaptureMode,
     SourceCursor,
 )
+from .context import CaptureRequest
 
 
 class CaptureMethod(ABC):
@@ -18,14 +18,14 @@ class CaptureMethod(ABC):
 
     @property
     @abstractmethod
-    def capture_mode(self) -> SourceCaptureMode:
+    def capture_mode(self) -> CaptureMode:
         """Declare the lifecycle category required by this algorithm."""
         raise NotImplementedError
 
     @abstractmethod
     def build_boundary(
         self,
-        config: ProducerExecutionSpec,
+        request: CaptureRequest,
         cursor: SourceCursor,
         run_started_at: datetime,
     ) -> SourceBoundary:
@@ -33,15 +33,14 @@ class CaptureMethod(ABC):
         raise NotImplementedError
 
 
-def boundary_reference(config: ProducerExecutionSpec, lower=None, upper=None) -> str:
+def boundary_reference(request: CaptureRequest, lower=None, upper=None) -> str:
     """Identify the bounded selection without storing credentials or business data."""
     selection = canonical_json(
         {
-            "source": config.source_object_ref,
-            "source_reader_name": config.source_reader_name,
-            "capture_mode": config.capture_mode.value,
-            "capture_method_ref": config.capture_method_ref,
-            "watermark_column": config.watermark_column,
+            "source": request.source_ref,
+            "source_reader_name": request.source_reader_name,
+            "capture_mode": request.capture_mode,
+            "watermark_column": request.watermark_column,
             "lower": lower,
             "upper": upper,
         }

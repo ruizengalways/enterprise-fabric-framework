@@ -1,12 +1,10 @@
 """Append-only SNAPSHOT Bronze writer."""
 
-from enterprise_fabric_framework.producer_api import BronzeRepresentation
-
 from .base import DeltaAppendBronzeWriter
 
 
 class DeltaSnapshotWriter(DeltaAppendBronzeWriter):
-    representation = BronzeRepresentation.SNAPSHOT
+    """Append snapshot rows to a Delta table."""
 
 
 __all__ = ["DeltaSnapshotWriter"]

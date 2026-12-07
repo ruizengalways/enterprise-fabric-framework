@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from enterprise_fabric_framework.connector import (
-    ConnectionHealthStatus,
-    FabricSqlDatabase,
-)
+from enterprise_fabric_framework.producer.readers.connection_health import ConnectionHealthStatus
+from enterprise_fabric_framework.producer.readers.fabric_sqldatabase import FabricSqlDatabase
 
 
 class _Cursor:

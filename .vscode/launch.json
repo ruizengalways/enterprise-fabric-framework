@@ -1,0 +1,12 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Ingest registered PostgreSQL tables to Bronze",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "examples.ingest_postgresql_to_bronze",
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

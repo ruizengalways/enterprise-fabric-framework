@@ -1,24 +1,27 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from enterprise_fabric_framework.connector.connectors import (
+import pytest
+
+from enterprise_fabric_framework.producer.capture import SqlServerCdcCapture
+from enterprise_fabric_framework.producer.contracts import ProducerExecutionSpec
+from enterprise_fabric_framework.producer.readers.connection_health import (
     ConnectionHealth,
     ConnectionHealthStatus,
-    Connector,
 )
-from enterprise_fabric_framework.connector.delta_sharing_connector import DeltaSharingConnector
 from enterprise_fabric_framework.producer.readers.delta_sharing_reader import DeltaSharingReader
 from enterprise_fabric_framework.producer.readers.jdbc_reader import JdbcReader
+from enterprise_fabric_framework.producer.readers.postgres_cdc_reader import PostgresCdcReader
 from enterprise_fabric_framework.producer.readers.reader import (
-    SnapshotReadBoundary,
     SnapshotSourceReader,
-    SourceCaptureMode,
-    SourceReadPlan,
-    SourceReadRequest,
     SourceReader,
-    WatermarkReadBoundary,
 )
+from enterprise_fabric_framework.producer.runtime import ProducerRuntime, ProducerRuntimeError
+from enterprise_fabric_framework.producer.writers.event_log import DeltaEventLogWriter
+from enterprise_fabric_framework.schema import SparkSchemaValidator
 
 
 class _Predicate:
@@ -43,8 +46,6 @@ class _Column:
 class _DataFrame:
     def __init__(self) -> None:
         self.predicate: _Predicate | None = None
-        self.limit_value: int | None = None
-        self.count_called = False
 
     def __getitem__(self, column_name: str) -> _Column:
         return _Column(column_name)
@@ -52,14 +53,6 @@ class _DataFrame:
     def where(self, predicate: _Predicate) -> _DataFrame:
         self.predicate = predicate
         return self
-
-    def limit(self, limit_value: int) -> _DataFrame:
-        self.limit_value = limit_value
-        return self
-
-    def count(self) -> int:
-        self.count_called = True
-        return 0
 
 
 class _SparkReader:
@@ -91,7 +84,7 @@ class _SparkSession:
         self.read = _SparkReader(dataframe)
 
 
-class _Connector(Connector):
+class _SnapshotSource:
     def __init__(self, dataframe: _DataFrame) -> None:
         self.dataframe = dataframe
         self.table_name: str | None = None
@@ -104,30 +97,73 @@ class _Connector(Connector):
         return ConnectionHealth(type(self).__name__, ConnectionHealthStatus.HEALTHY)
 
 
-class _WatermarkReader(SourceReader):
-    supports_watermark = True
+class SourceReaderTests(unittest.TestCase):
+    def test_delta_sharing_reader_declares_modes_and_rejects_cdc_before_spark(self) -> None:
+        spark = _SparkSession(_DataFrame())
+        reader = DeltaSharingReader(spark, profile_path="profile.json")
+        self.assertEqual(
+            DeltaSharingReader.supported_capture_modes,
+            {"full": "read_full", "watermark": "read_watermark"},
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError, r"DeltaSharingReader does not support CDC.*FULL, WATERMARK",
+        ):
+            reader.read("CDC", table_name="share.schema.bike_trips", lower_bound=1, upper_bound=2)
+        self.assertIsNone(spark.read.format_name)
 
-    def read(self, request: SourceReadRequest):
-        return self.read_from_request(request)
+    def test_runtime_rejects_a_mode_outside_the_readers_capabilities_at_preflight(self) -> None:
+        spec = ProducerExecutionSpec.model_validate({
+            "source_reader": "bike_delta_sharing",
+            "source_ref": "share.schema.bike_trips",
+            "bronze_target": "bronze.bike_trips",
+            "bronze_writer": "delta_event_log@1",
+            "read_mode": "CDC",
+            "schema_policy": {"schema_ref": "bike_trips", "mode": "STRICT", "columns": []},
+        })
+        spark = _SparkSession(_DataFrame())
 
+        with self.assertRaises(ProducerRuntimeError) as error:
+            ProducerRuntime(
+                execution_spec=spec,
+                reader=DeltaSharingReader(spark, profile_path="profile.json"),
+                capture_method=SqlServerCdcCapture(),
+                writer=DeltaEventLogWriter(),
+                schema_validator=SparkSchemaValidator(),
+                quality_evaluator=None,
+                reconciliation_evaluator=None,
+            )
 
-class SourceReadRequestTests(unittest.TestCase):
-    def test_delta_sharing_reader_uses_the_delta_sharing_connector(self) -> None:
+        self.assertEqual(error.exception.code, "READER_CAPTURE_MODE_UNSUPPORTED")
+        self.assertEqual(error.exception.stage, "VALIDATE_CAPABILITIES")
+        self.assertIsNone(spark.read.format_name)
+
+    def test_delta_sharing_full_read_calls_subclass_at_the_pinned_version(self) -> None:
+        dataframe = _DataFrame()
+
+        class BikeDeltaSharingReader(DeltaSharingReader):
+            def read_full(self, table_name: str, *, version: int):
+                self.full_read = (table_name, version)
+                return dataframe
+
+        reader = BikeDeltaSharingReader(_SparkSession(_DataFrame()), profile_path="profile.json")
+        args = {"table_name": "share.schema.bike_trips", "version": 17}
+
+        result = reader.read("FULL", **args)
+
+        self.assertEqual(reader.full_read, ("share.schema.bike_trips", 17))
+        self.assertIs(result.dataframe, dataframe)
+        self.assertEqual(result.evidence.arguments, args)
+
+    def test_delta_sharing_reader_pins_the_version_for_spark(self) -> None:
         dataframe = _DataFrame()
         spark = _SparkSession(dataframe)
         reader = DeltaSharingReader(spark, profile_path="profile.json")
-        request = SourceReadRequest.for_watermark(
-            SourceReadPlan(
-                source_object="share.schema.customer",
-                capture_mode=SourceCaptureMode.WATERMARK,
-                watermark_column="modified_at",
-            ),
+        result = reader.read(
+            "watermark", table_name="share.schema.customer", watermark_column="modified_at",
             lower_bound="2026-09-24T00:00:00Z",
             upper_bound="2026-09-25T00:00:00Z",
-            source_version=17,
+            version=17,
         )
-
-        result = reader.read(request)
 
         self.assertIs(result.dataframe, dataframe)
         self.assertEqual(spark.read.format_name, "deltaSharing")
@@ -137,21 +173,16 @@ class SourceReadRequestTests(unittest.TestCase):
 
     def test_snapshot_reader_reads_the_configured_source(self) -> None:
         dataframe = _DataFrame()
-        connector = _Connector(dataframe)
-        request = SourceReadRequest.for_snapshot(
-            SourceReadPlan(
-                source_object="crm.customer",
-                capture_mode=SourceCaptureMode.FULL,
-            ),
-            source_version="42",
-        )
-
-        result = SnapshotSourceReader(connector).read(request)
+        source = _SnapshotSource(dataframe)
+        reader = SnapshotSourceReader(source)
+        args = {"table_name": "crm.customer", "version": "42"}
+        result = reader.read("FULL", **args)
 
         self.assertIs(result.dataframe, dataframe)
-        self.assertEqual(connector.table_name, "crm.customer")
-        self.assertEqual(result.evidence.boundary, SnapshotReadBoundary(source_version="42"))
+        self.assertEqual(source.table_name, "crm.customer")
+        self.assertEqual(result.evidence.arguments, args)
         self.assertIsNone(result.evidence.source_row_count)
+        self.assertEqual(reader.health(), source.health())
 
     def test_jdbc_reader_executes_a_bounded_watermark_read(self) -> None:
         dataframe = _DataFrame()
@@ -163,17 +194,11 @@ class SourceReadRequestTests(unittest.TestCase):
             password="runtime-password",
             options={"driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver"},
         )
-        request = SourceReadRequest.for_watermark(
-            SourceReadPlan(
-                source_object="dbo.customer",
-                capture_mode=SourceCaptureMode.WATERMARK,
-                watermark_column="modified_at",
-            ),
+        result = reader.read(
+            "WATERMARK", table_name="dbo.customer", watermark_column="modified_at",
             lower_bound="2026-09-24T00:00:00Z",
             upper_bound="2026-09-25T00:00:00Z",
         )
-
-        result = reader.read(request)
 
         self.assertIs(result.dataframe, dataframe)
         self.assertEqual(spark.read.format_name, "jdbc")
@@ -200,89 +225,75 @@ class SourceReadRequestTests(unittest.TestCase):
             username="runtime-user",
             password="runtime-password",
         )
-        request = SourceReadRequest.for_snapshot(
-            SourceReadPlan(
-                source_object="dbo.customer",
-                capture_mode=SourceCaptureMode.FULL,
-            ),
-            source_version=17,
-        )
-
         with self.assertRaisesRegex(ValueError, "does not support source-version"):
-            reader.read(request)
+            reader.read("FULL", table_name="dbo.customer", version=17)
 
-    def test_delta_sharing_connector_proves_access_with_one_source_row(self) -> None:
-        dataframe = _DataFrame()
-        connector = DeltaSharingConnector(
-            _SparkSession(dataframe),
-            "profile.json",
+    def test_delta_sharing_health_uses_table_metadata(self) -> None:
+        protocol = pytest.importorskip("delta_sharing.protocol")
+        reader = DeltaSharingReader(
+            None,
+            profile_path="profile.json",
             health_check_resource="share.schema.customer",
         )
+        profile = SimpleNamespace(endpoint="https://sharing.example.test", bearer_token="token")
+        with (
+            patch.object(protocol.DeltaSharingProfile, "read_from_file", return_value=profile),
+            patch(
+                "enterprise_fabric_framework.producer.readers.delta_sharing_reader.ApiClient",
+                autospec=True,
+            ) as client,
+        ):
+            client.return_value.health.return_value = ConnectionHealth(
+                "ApiClient", ConnectionHealthStatus.HEALTHY,
+            )
+            result = reader.health()
 
-        result = connector.health()
-
-        self.assertEqual(result.connector_type, "DeltaSharingConnector")
+        client.assert_called_once_with(
+            "https://sharing.example.test", access_token="token",
+            health_path="/shares/share/schemas/schema/tables/customer/metadata", timeout_seconds=8,
+        )
+        self.assertEqual(result.connector_type, "DeltaSharingReader")
         self.assertEqual(result.status, ConnectionHealthStatus.HEALTHY)
         self.assertEqual(result.resource_ref, "share.schema.customer")
-        self.assertEqual(dataframe.limit_value, 1)
-        self.assertTrue(dataframe.count_called)
 
-    def test_delta_sharing_health_reports_when_a_resource_is_not_configured(self) -> None:
-        connector = DeltaSharingConnector(_SparkSession(_DataFrame()), "profile.json")
-
-        health = connector.health()
+    def test_source_reader_health_defaults_to_not_configured(self) -> None:
+        health = SourceReader().health()
 
         self.assertEqual(health.status, ConnectionHealthStatus.NOT_CONFIGURED)
 
-    def test_watermark_reader_uses_an_inclusive_exclusive_predicate(self) -> None:
-        dataframe = _DataFrame()
-        request = SourceReadRequest.for_watermark(
-            SourceReadPlan(
-                source_object="crm.customer",
-                capture_mode=SourceCaptureMode.WATERMARK,
-                watermark_column="modified_at",
-            ),
-            lower_bound="2026-09-24T00:00:00Z",
-            upper_bound="2026-09-25T00:00:00Z",
-        )
+    def test_delta_sharing_rejects_invalid_arguments_before_spark(self) -> None:
+        spark = _SparkSession(_DataFrame())
+        reader = DeltaSharingReader(spark, profile_path="profile.json")
+        args = {"table_name": "share.schema.bike_trips", "version": True}
+        with self.assertRaisesRegex(ValueError, "nonnegative integer source version"):
+            reader.read("FULL", **args)
+        with self.assertRaisesRegex(ValueError, "nonnegative integer source version"):
+            reader.validate_read("FULL", **args)
+        with self.assertRaisesRegex(TypeError, "version"):
+            reader.read("FULL", table_name="share.schema.bike_trips", versoin=17)
+        with self.assertRaisesRegex(TypeError, "version"):
+            reader.validate_read("FULL", table_name="share.schema.bike_trips", versoin=17)
+        self.assertIsNone(spark.read.format_name)
 
-        result = _WatermarkReader(_Connector(dataframe)).read(request)
+    def test_snapshot_reader_rejects_a_watermark_read(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "does not support WATERMARK"):
+            SnapshotSourceReader(_SnapshotSource(_DataFrame())).read("WATERMARK", table_name="crm.customer")
+
+    def test_postgres_cdc_dispatches_its_own_keyword_arguments(self) -> None:
+        dataframe = _DataFrame()
+        reader = PostgresCdcReader(
+            None, url="jdbc:test", username="tester", password="test", slot_name="customer_slot",
+        )
+        args = {"table_name": "public.customer", "after_lsn": "0/1", "until_lsn": "0/2"}
+        reader.validate_read("CDC", **args)
+        with self.assertRaisesRegex(ValueError, "invalid PostgreSQL WAL position"):
+            reader.read("CDC", **(args | {"until_lsn": "bad"}))
+
+        with patch.object(reader, "_query", side_effect=[
+            SimpleNamespace(first=lambda: SimpleNamespace(confirmed_lsn="0/1", flushed_lsn="0/2")),
+            dataframe,
+        ]):
+            result = reader.read("cdc", **args)
 
         self.assertIs(result.dataframe, dataframe)
-        self.assertEqual(
-            dataframe.predicate.value if dataframe.predicate else None,
-            "(modified_at >= 2026-09-24T00:00:00Z) AND (modified_at < 2026-09-25T00:00:00Z)",
-        )
-        self.assertEqual(
-            result.evidence.boundary,
-            WatermarkReadBoundary(
-                lower_bound="2026-09-24T00:00:00Z",
-                upper_bound="2026-09-25T00:00:00Z",
-            ),
-        )
-
-    def test_request_rejects_a_boundary_for_the_wrong_capture_mode(self) -> None:
-        plan = SourceReadPlan(
-            source_object="crm.customer",
-            capture_mode=SourceCaptureMode.FULL,
-        )
-
-        with self.assertRaisesRegex(TypeError, "FULL read requires"):
-            SourceReadRequest(
-                plan=plan,
-                boundary=WatermarkReadBoundary(lower_bound=1, upper_bound=2),
-            )
-
-    def test_snapshot_reader_rejects_a_watermark_request(self) -> None:
-        request = SourceReadRequest.for_watermark(
-            SourceReadPlan(
-                source_object="crm.customer",
-                capture_mode=SourceCaptureMode.WATERMARK,
-                watermark_column="modified_at",
-            ),
-            lower_bound=1,
-            upper_bound=2,
-        )
-
-        with self.assertRaisesRegex(NotImplementedError, "does not support WATERMARK"):
-            SnapshotSourceReader(_Connector(_DataFrame())).read(request)
+        self.assertEqual(result.evidence.arguments, args)

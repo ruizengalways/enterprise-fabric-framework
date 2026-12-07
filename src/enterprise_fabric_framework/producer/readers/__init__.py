@@ -1,34 +1,37 @@
 """Source readers and the stable references owned by this package."""
 
-from enterprise_fabric_framework.connector import DeltaSharingConnector
-
+from .coinbase_websocket_reader import CoinbaseWebSocketReader
 from .delta_sharing_reader import DeltaSharingReader
+from .http_api_reader import CitiBikeApiReader, GitHubIssuesApiReader, HttpApiReader, OpenSkyApiReader
 from .jdbc_reader import JdbcReader
+from .postgres_cdc_reader import PostgresCdcReader
+from .sql_server_cdc_reader import SqlServerCdcReader
 from .reader import (
-    SnapshotReadBoundary,
     SnapshotSourceReader,
-    SourceCaptureMode,
-    SourceReadBoundary,
     SourceReadEvidence,
-    SourceReadPlan,
-    SourceReadRequest,
     SourceReadResult,
     SourceReader,
-    WatermarkReadBoundary,
 )
+from .reader_resolver import ReaderResolutionError, SourceReaderResolver
+from .usgs_api_reader import UsgsApiReader
+from .wikimedia_sse_reader import WikimediaSseReader
 
 __all__ = [
-    "DeltaSharingConnector",
+    "CitiBikeApiReader",
+    "CoinbaseWebSocketReader",
     "DeltaSharingReader",
+    "GitHubIssuesApiReader",
+    "HttpApiReader",
     "JdbcReader",
-    "SnapshotReadBoundary",
+    "OpenSkyApiReader",
+    "PostgresCdcReader",
+    "ReaderResolutionError",
     "SnapshotSourceReader",
-    "SourceCaptureMode",
-    "SourceReadBoundary",
     "SourceReadEvidence",
-    "SourceReadPlan",
-    "SourceReadRequest",
     "SourceReadResult",
     "SourceReader",
-    "WatermarkReadBoundary",
+    "SourceReaderResolver",
+    "SqlServerCdcReader",
+    "UsgsApiReader",
+    "WikimediaSseReader",
 ]

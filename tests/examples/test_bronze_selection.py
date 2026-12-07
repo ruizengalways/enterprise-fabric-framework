@@ -27,9 +27,8 @@ def database_with_configs():
     database.configuration_rows = [database.configuration_row, {
         **database.configuration_row,
         "source_to_bronze_config_id": "producer-102",
-        "dataset_id": "other",
         "execution_group_id": "other_group",
-        "source_reader_name": "unregistered",
+        "source_reader": "unregistered",
     }]
     return database
 
@@ -88,7 +87,7 @@ def test_group_subset_excludes_invalid_unselected_config_before_runtime_validati
     database = database_with_configs()
     database.configuration_rows[1]["execution_group_id"] = "crm_daily"
     # This unselected row would fail configuration validation if preparation loaded it.
-    database.configuration_rows[1]["capture_mode"] = "INVALID"
+    database.configuration_rows[1]["read_mode"] = "INVALID"
     manager = SqlBronzeControlPlaneManager(database.connect)
     dependencies, resolvers = _custom_dependencies(database.plan)
     settings = BronzeExecutionSettings.from_mapping({
@@ -171,7 +170,7 @@ def test_explicit_multi_group_selection_shares_one_fresh_run_and_ignores_group_e
     database = database_with_configs()
     database.configuration_rows[0]["group_enabled"] = True
     database.configuration_rows[1].update(
-        source_reader_name="partner_share", group_enabled=False,
+        source_reader="partner_share", group_enabled=False,
     )
     manager = SqlBronzeControlPlaneManager(database.connect)
     dependencies, resolvers = _custom_dependencies(database.plan)

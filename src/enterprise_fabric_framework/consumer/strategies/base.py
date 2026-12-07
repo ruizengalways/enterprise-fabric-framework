@@ -1,4 +1,4 @@
-"""Silver strategy contract for applying a micro-batch to a Silver target."""
+"""Silver strategy contract for applying a bounded batch to a Silver target."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class SilverLoadExecutor(Protocol):
     """Registered implementation that applies one frozen Silver strategy."""
 
     def load(self, request: SilverLoadRequest) -> SilverLoadResult:
-        """Apply one micro-batch to the Silver target."""
+        """Apply one bounded batch to the Silver target."""
 
         ...
 

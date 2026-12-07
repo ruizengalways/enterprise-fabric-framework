@@ -1,0 +1,124 @@
+x-sql-password: &sql-password "LocalOnly#Fabric46"
+# Set either source in the Docker Compose .env file to an absolute host directory for a bind mount.
+x-data-mounts:
+  sql: &sql-data-mount "${FABRIC_SQL_VOLUME_SOURCE:-sql-data}:/var/opt/mssql"
+  spark: &spark-data-mount "${FABRIC_SPARK_VOLUME_SOURCE:-spark-data}:/home/developer/spark-data"
+
+services:
+  sql:
+    image: &sql-image mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: *sql-password
+      MSSQL_AGENT_ENABLED: "true"
+    ports:
+      - "127.0.0.1:${FABRIC_CONTROL_SQL_PORT:-1433}:1433"
+    volumes:
+      - *sql-data-mount
+      - ./init/seeds/local_mssql/content/cdc:/fixtures/cdc:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - SQLCMDPASSWORD="$$MSSQL_SA_PASSWORD" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q "SELECT 1" >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+
+  sql-init:
+    image: *sql-image
+    platform: linux/amd64
+    environment:
+      SQLCMDPASSWORD: *sql-password
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        sqlcmd=/opt/mssql-tools18/bin/sqlcmd
+        "$$sqlcmd" -S sql -U sa -C -b -Q "IF DB_ID(N'fabric_control') IS NULL CREATE DATABASE fabric_control"
+        attempts=30
+        until "$$sqlcmd" -S sql -U sa -C -b -l 2 -d fabric_control -Q "SELECT 1" >/dev/null 2>&1; do
+          attempts=$$((attempts - 1))
+          if [ "$$attempts" -eq 0 ]; then
+            printf '%s\n' "fabric_control did not become available." >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        for script in /init/*.sql; do
+          "$$sqlcmd" -S sql -U sa -C -b -d fabric_control -i "$$script"
+        done
+    volumes:
+      - ./init/control_plane:/init:ro
+    depends_on:
+      sql:
+        condition: service_healthy
+
+  local-mssql-seed:
+    image: *sql-image
+    platform: linux/amd64
+    environment:
+      SQLCMDPASSWORD: *sql-password
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        sqlcmd=/opt/mssql-tools18/bin/sqlcmd
+        "$$sqlcmd" -S sql -U sa -C -b -d fabric_control -i /seeds/content/records.sql
+        "$$sqlcmd" -S sql -U sa -C -b -d fabric_control -i /seeds/control_plane/source_to_bronze.sql
+        "$$sqlcmd" -S sql -U sa -C -b -d fabric_control -i /seeds/control_plane/cdc.sql
+    volumes:
+      - ./init/seeds/local_mssql:/seeds:ro
+    depends_on:
+      sql-init:
+        condition: service_completed_successfully
+
+  postgres-cdc:
+    image: postgres:18.7-alpine3.24
+    profiles: [postgres-cdc]
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_DB: source_fixture
+      POSTGRES_USER: source_test
+      POSTGRES_PASSWORD: source_test_local_only
+    ports:
+      - "127.0.0.1:${FABRIC_POSTGRES_CDC_PORT:-5432}:5432"
+    volumes:
+      - postgres-cdc-data:/var/lib/postgresql
+      - ./init/seeds/local_postgresql/content/init:/docker-entrypoint-initdb.d:ro
+      - ./init/seeds/local_postgresql/content/mutate.sql:/fixtures/mutate.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "source_test", "-d", "source_fixture"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  dev:
+    build:
+      context: .
+      dockerfile: scripts/dev/Spark.Dockerfile
+    init: true
+    command: ["sleep", "infinity"]
+    volumes:
+      - .:/workspace
+      - *spark-data-mount
+    environment:
+      CONTROL_PLANE_MODE: DEV_LOCAL_SQL
+      CONTROL_PLANE_CONNECTION_STRING: 'Server=sql,1433;Database=fabric_control;UID=sa;PWD={LocalOnly#Fabric46};Encrypt=yes;TrustServerCertificate=yes'
+      SQL_STATEMENTS_DIRECTORY: /workspace/src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common
+      EXECUTION_GROUP_ID: local_mssql
+      LOCAL_MSSQL_JDBC_URL: 'jdbc:sqlserver://sql:1433;databaseName=fabric_control;encrypt=true;trustServerCertificate=true'
+      LOCAL_MSSQL_JDBC_USERNAME: sa
+      LOCAL_MSSQL_JDBC_PASSWORD: *sql-password
+      LOCAL_MSSQL_CDC_JDBC_URL: &mssql-cdc-url 'jdbc:sqlserver://sql:1433;databaseName=local_mssql_cdc;encrypt=true;trustServerCertificate=true'
+      SQL_SERVER_CDC_JDBC_URL: *mssql-cdc-url
+      SQL_SERVER_CDC_JDBC_USERNAME: sa
+      SQL_SERVER_CDC_JDBC_PASSWORD: *sql-password
+    depends_on:
+      local-mssql-seed:
+        condition: service_completed_successfully
+
+volumes:
+  sql-data:
+  spark-data:
+  postgres-cdc-data:

@@ -220,3 +220,17 @@ __marimo__/
 # Local Spark/Delta test state
 spark-warehouse/
 metastore_db/
+
+# Deployment credentials and local runtime files
+.env.*
+!.env.example
+!.env.docker.example
+*.share
+*.pem
+*.key
+*.pfx
+.IdentityService/
+.azure/
+.enterprise-fabric-framework/
+sqlserver-data/
+derby.log

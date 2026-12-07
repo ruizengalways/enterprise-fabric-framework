@@ -245,17 +245,16 @@ def test_named_readers_run_jdbc_and_delta_sharing_through_public_runtime(monkeyp
 
     database = _Database()
     database.configuration_row.update(
-        source_reader_name="crm_jdbc",
-        source_object_ref="crm.customer",
+        source_reader="crm_jdbc",
+        source_ref="crm.customer",
     )
     database.configuration_rows = [
         database.configuration_row,
         {
             **database.configuration_row,
             "source_to_bronze_config_id": "producer-102",
-            "dataset_id": "partner_products",
-            "source_reader_name": "partner_share",
-            "source_object_ref": "share.partner.products",
+            "source_reader": "partner_share",
+            "source_ref": "share.partner.products",
             "bronze_relation_ref": "bronze.partner_products",
         },
     ]

@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any
 
-from enterprise_fabric_framework.connector import JdbcConnector
-from enterprise_fabric_framework.producer_api import SourceBoundary
+from enterprise_fabric_framework.producer.contracts import SourceBoundary
 
-from .reader import (
-    SnapshotReadBoundary,
-    SourceReader,
-    SourceReadRequest,
-    SourceReadResult,
-    WatermarkReadBoundary,
+from .connection_health import ConnectionHealth, ConnectionHealthStatus
+from .reader import DataFrame, SourceReader, validate_watermark_parameters
+
+
+_JDBC_TABLE_REF = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_$#@]*(?:\.[A-Za-z_][A-Za-z0-9_$#@]*)*\Z"
 )
+_RESERVED_OPTIONS = frozenset({"dbtable", "password", "query", "url", "user"})
 
 
 class JdbcReader(SourceReader):
     """Read JDBC snapshots or bounded watermark ranges through Spark."""
 
-    supports_watermark = True
+    supported_capture_modes = {"full": "read_full", "watermark": "read_watermark"}
 
     def __init__(
         self,
@@ -44,7 +45,94 @@ class JdbcReader(SourceReader):
             for key, value in connection_options.items()
         ):
             raise ValueError("JDBC options must contain only string values")
-        super().__init__(JdbcConnector(spark, url, username, password, connection_options))
+        invalid_options = sorted(
+            option for option in connection_options if option.lower() in _RESERVED_OPTIONS
+        )
+        if invalid_options:
+            raise ValueError(
+                "JDBC connection options contain reserved names: "
+                + ",".join(invalid_options)
+            )
+        if any(not key.strip() or not value.strip() for key, value in connection_options.items()):
+            raise ValueError("JDBC connection option names and values must not be empty")
+
+        self._spark = spark
+        self._url = url
+        self._connection_options = dict(connection_options)
+        self._connection_options["user"] = username
+        self._connection_options["password"] = password
+
+    def read_full(self, table_name: str, *, version: int | None = None) -> DataFrame:
+        self._validate_read_full(table_name, version=version)
+        return self.snapshot(table_name)
+
+    def read_watermark(
+        self, table_name: str, *, watermark_column: str, lower_bound: object,
+        upper_bound: object, version: int | None = None,
+    ) -> DataFrame:
+        self._validate_read_watermark(
+            table_name, watermark_column=watermark_column,
+            lower_bound=lower_bound, upper_bound=upper_bound, version=version,
+        )
+        if lower_bound is None:
+            raise ValueError("WATERMARK requires pinned bounds")
+        dataframe = self.snapshot(table_name)
+        return dataframe.where(
+            (dataframe[watermark_column] >= lower_bound) & (dataframe[watermark_column] < upper_bound)
+        )
+
+    def _validate_read_full(self, table_name: str, *, version: int | None = None) -> None:
+        _validate_table_ref(table_name)
+        if version is not None:
+            raise ValueError("JDBC reader does not support source-version reads")
+
+    def _validate_read_watermark(
+        self, table_name: str, *, watermark_column: str, lower_bound: object,
+        upper_bound: object, version: int | None = None,
+    ) -> None:
+        self._validate_read_full(table_name, version=version)
+        validate_watermark_parameters(watermark_column, lower_bound, upper_bound)
+
+    def snapshot(self, table_name: str) -> DataFrame:
+        """Read one dotted table identifier through Spark's JDBC data source."""
+
+        table_ref = _validate_table_ref(table_name)
+        return (
+            self._spark.read.format("jdbc")
+            .option("url", self._url)
+            .option("dbtable", table_ref)
+            .options(**self._connection_options)
+            .load()
+        )
+
+    def health(self) -> ConnectionHealth:
+        """Execute a constant query through the configured Spark JDBC connection."""
+
+        options = {
+            name: value for name, value in self._connection_options.items()
+            if name.lower() not in {"partitioncolumn", "lowerbound", "upperbound", "numpartitions"}
+        }
+        try:
+            row = (
+                self._spark.read.format("jdbc")
+                .option("url", self._url)
+                .option("query", "SELECT 1 AS healthy")
+                .options(**options)
+                .load()
+                .first()
+            )
+            if row is None or row[0] != 1:
+                raise RuntimeError("JDBC health query did not return 1")
+        except Exception as error:
+            return ConnectionHealth(
+                connector_type=type(self).__name__,
+                status=ConnectionHealthStatus.UNHEALTHY,
+                detail=type(error).__name__,
+            )
+        return ConnectionHealth(
+            connector_type=type(self).__name__,
+            status=ConnectionHealthStatus.HEALTHY,
+        )
 
     def prepare_boundary(self, source_object: str, boundary: SourceBoundary) -> SourceBoundary:
         """JDBC cannot supply or honor a source-version identity."""
@@ -52,14 +140,10 @@ class JdbcReader(SourceReader):
             raise ValueError("JDBC reader does not support source-version reads")
         return boundary
 
-    def read(self, request: SourceReadRequest) -> SourceReadResult:
-        """Execute the frozen read while rejecting unsupported source-version claims."""
-
-        boundary = request.boundary
-        if isinstance(boundary, (SnapshotReadBoundary, WatermarkReadBoundary)):
-            if boundary.source_version is not None:
-                raise ValueError("JDBC reader does not support source-version reads")
-        return self.read_from_request(request)
+def _validate_table_ref(table_ref: str) -> str:
+    if not isinstance(table_ref, str) or not _JDBC_TABLE_REF.fullmatch(table_ref):
+        raise ValueError("JDBC table reference must be a dotted identifier")
+    return table_ref
 
 
 __all__ = ["JdbcReader"]

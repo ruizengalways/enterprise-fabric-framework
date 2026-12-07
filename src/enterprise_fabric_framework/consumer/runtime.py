@@ -16,7 +16,7 @@ class ConsumerRuntimeDependencies:
 
 
 class ConsumerRuntime:
-    """Runs one frozen consumer query through Structured Streaming."""
+    """Deferred runtime for a bounded Bronze-to-Silver batch."""
 
     def __init__(self, dependencies: ConsumerRuntimeDependencies) -> None:
         self._dependencies = dependencies

@@ -6,7 +6,6 @@ from pydantic import ValidationError
 from enterprise_fabric_framework.producer.capture import FullCapture, WatermarkCapture
 from enterprise_fabric_framework.producer_api import (
     ProducerExecutionSpec,
-    SourceCaptureMode,
     SourceCursor,
 )
 from tests.helpers import execution_template, prepared_execution
@@ -16,7 +15,7 @@ START = datetime(2026, 9, 3, tzinfo=timezone.utc)
 
 def watermark_spec(**changes):
     spec = prepared_execution(
-        execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+        execution_template(read_mode="WATERMARK")
     ).execution_spec
     return ProducerExecutionSpec.model_validate(
         {

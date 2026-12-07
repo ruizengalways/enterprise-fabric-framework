@@ -86,9 +86,7 @@ def test_contradictory_explicit_boundary_fails_before_source_read():
 
 
 def test_watermark_data_execution_does_not_require_control_or_lease_resources():
-    from enterprise_fabric_framework.producer_api import SourceCaptureMode
-
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     plan.lease_resource_keys = ()
     runtime, resolvers = data_runtime(plan, [])
     execution = prepared_execution(plan)

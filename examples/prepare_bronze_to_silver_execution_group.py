@@ -1,9 +1,8 @@
 """Prepare a Silver group from current control tables; no Silver data writes yet.
 
-Apply sql/control_plane/003_silver_preparation.sql and register Silver configurations first.
+Apply init/control_plane/003_silver_preparation.sql and register Silver configurations first.
 Required settings: EXECUTION_GROUP_ID, CONTROL_PLANE_CONNECTION_STRING.
-Optional: UPSTREAM_BRONZE_RUN_ID, IGNORE_DEPENDENCIES (default false), VERBOSE,
-SAVE_SNAPSHOT. Without configured dependencies, no upstream Run is required (e.g. S3 Bronze).
+Optional: UPSTREAM_BRONZE_RUN_ID, IGNORE_DEPENDENCIES (default false), VERBOSE. Without configured dependencies, no upstream Run is required (e.g. S3 Bronze).
 
 A Fabric notebook can call main() without Python arguments. Its printed JSON is a preparation
 summary, not a Silver completion result. Notebook parameter/exit-value wiring belongs to deployment.
@@ -16,12 +15,9 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, Secret, StringConstraints
 
-from enterprise_fabric_framework.connector import FabricSqlDatabase
+from enterprise_fabric_framework.control_plane.connection_factory import local_sql_connection_factory
 from enterprise_fabric_framework.consumer.delivery import PreparedSilverExecutionGroup
-from enterprise_fabric_framework.control_plane import (
-    SilverControlPlaneManager,
-    SqlSilverControlPlaneManager,
-)
+from enterprise_fabric_framework.control_plane import SilverControlPlaneManager
 
 NonBlankText = Annotated[str, StringConstraints(strict=True, min_length=1, pattern=r"\S")]
 
@@ -35,7 +31,6 @@ class SilverExecutionGroupSettings(BaseModel):
     )
     ignore_dependencies: bool = Field(default=False, alias="IGNORE_DEPENDENCIES")
     verbose: bool = Field(default=True, alias="VERBOSE")
-    save_snapshot: bool = Field(default=True, alias="SAVE_SNAPSHOT")
     control_plane_connection_string: Secret[NonBlankText] = Field(
         alias="CONTROL_PLANE_CONNECTION_STRING",
     )
@@ -44,8 +39,8 @@ class SilverExecutionGroupSettings(BaseModel):
 def build_dependencies(settings: SilverExecutionGroupSettings) -> SilverControlPlaneManager:
     """Replace the manager here when adapting to company-owned control tables."""
 
-    return SqlSilverControlPlaneManager(
-        FabricSqlDatabase(settings.control_plane_connection_string.get_secret_value()).connect,
+    return SilverControlPlaneManager(
+        local_sql_connection_factory(settings.control_plane_connection_string.get_secret_value()),
     )
 
 
@@ -60,7 +55,6 @@ def prepare_execution_group(
         upstream_bronze_run_id=settings.upstream_bronze_run_id,
         ignore_dependencies=settings.ignore_dependencies,
         verbose=settings.verbose,
-        save_snapshot=settings.save_snapshot,
     )
 
 

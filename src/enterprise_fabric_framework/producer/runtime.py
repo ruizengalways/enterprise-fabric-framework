@@ -7,7 +7,7 @@ from dataclasses import replace
 from collections.abc import Callable
 from datetime import datetime
 
-from enterprise_fabric_framework.producer_api import (
+from enterprise_fabric_framework.producer.contracts import (
     BronzeManifestResult,
     BronzeRunError,
     BronzeRunStatus,
@@ -16,22 +16,13 @@ from enterprise_fabric_framework.producer_api import (
     ProducerExecutionSpec,
     PreparedBronzeExecution,
     ProducerRunResult,
-    SourceCaptureMode,
     SourceCursor,
     SourceBoundary,
     SourceReadEvidence,
 )
-from enterprise_fabric_framework.producer.capture import CaptureMethod
-from enterprise_fabric_framework.producer.readers import (
-    SnapshotReadBoundary,
-    SourceReader,
-    SourceReadPlan,
-    SourceReadRequest,
-    WatermarkReadBoundary,
-)
-from enterprise_fabric_framework.producer.readers import (
-    SourceCaptureMode as ReaderCaptureMode,
-)
+from enterprise_fabric_framework.producer.capture import CaptureMethod, CaptureRequest
+from enterprise_fabric_framework.producer.readers import SourceReader
+from enterprise_fabric_framework.producer.readers.reader import DataFrame, SourceReaderError
 from enterprise_fabric_framework.producer.writers import (
     BronzeWriter,
     BronzeWriteRequest,
@@ -39,24 +30,18 @@ from enterprise_fabric_framework.producer.writers import (
 )
 from enterprise_fabric_framework.quality import (
     DataQualityEvaluator,
+    NotNullDataQualityEvaluator,
     QualityRunResult,
 )
 from enterprise_fabric_framework.reconciliation import (
+    CompositeReconciliationEvaluator,
     ReconciliationEvaluator,
     ReconciliationEvidence,
     ReconciliationResult,
 )
-from enterprise_fabric_framework.schema import SchemaValidationResult, SchemaValidator
+from enterprise_fabric_framework.schema import SchemaMode, SchemaValidationResult, SchemaValidator
 
 LOGGER = logging.getLogger(__name__)
-
-
-def validate_worker_id(worker_id: object) -> str:
-    if not isinstance(worker_id, str) or not worker_id.strip():
-        raise ValueError("worker_id must be a nonblank string of at most 80 characters")
-    if len(worker_id) > 80:
-        raise ValueError("worker_id must be a nonblank string of at most 80 characters")
-    return worker_id
 
 
 class ProducerRuntime:
@@ -74,22 +59,65 @@ class ProducerRuntime:
         capture_method: CaptureMethod,
         writer: BronzeWriter,
         schema_validator: SchemaValidator,
-        quality_evaluator: DataQualityEvaluator,
-        reconciliation_evaluator: ReconciliationEvaluator,
+        quality_evaluator: DataQualityEvaluator | None,
+        reconciliation_evaluator: ReconciliationEvaluator | None,
         commit_evidence_resolver: DeltaCommitEvidenceResolver | None = None,
     ) -> None:
-        if capture_method.capture_mode is not execution_spec.capture_mode:
+        if capture_method.capture_mode != execution_spec.read_mode:
             raise ProducerRuntimeError("CAPTURE_MODE_MISMATCH", "VALIDATE_CAPABILITIES", retryable=False)
+        try:
+            reader.validate_read(execution_spec.read_mode, **_read_arguments(execution_spec))
+        except NotImplementedError as error:
+            raise ProducerRuntimeError(
+                "READER_CAPTURE_MODE_UNSUPPORTED", "VALIDATE_CAPABILITIES", retryable=False,
+                detail=str(error),
+            ) from error
+        except (TypeError, ValueError) as error:
+            raise ProducerRuntimeError(
+                "INVALID_SOURCE_PARAMETERS", "VALIDATE_CAPABILITIES", retryable=False,
+                detail=str(error),
+            ) from error
+        watermark_column = execution_spec.watermark_column
+        if (
+            watermark_column is not None
+            and execution_spec.schema_policy.mode is SchemaMode.STRICT
+            and not any(
+                column.name.casefold() == watermark_column.casefold()
+                for column in execution_spec.schema_policy.columns
+            )
+        ):
+            raise ProducerRuntimeError(
+                "INVALID_SOURCE_PARAMETERS", "VALIDATE_CAPABILITIES", retryable=False,
+                detail=f"watermark_column {watermark_column!r} is missing from the declared source schema",
+            )
+        try:
+            writer.validate_target(execution_spec.bronze_target)
+        except ValueError as error:
+            raise ProducerRuntimeError(
+                "INVALID_BRONZE_TARGET", "VALIDATE_CAPABILITIES", retryable=False,
+                detail=str(error),
+            ) from error
+        if (execution_spec.quality_rules and quality_evaluator is None
+                or execution_spec.reconciliation_rules and reconciliation_evaluator is None):
+            raise ProducerRuntimeError("MISSING_POLICY_EVALUATOR", "VALIDATE_CAPABILITIES", retryable=False)
         self._execution_spec = execution_spec
-        self._reader = reader
-        self._capture_method = capture_method
-        self._writer = writer
-        self._schema_validator = schema_validator
-        self._quality_evaluator = quality_evaluator
-        self._reconciliation_evaluator = reconciliation_evaluator
-        self._commit_evidence_resolver = commit_evidence_resolver
+        self.source_reader = reader
+        self.capture_method = capture_method
+        self.ingestion_method = writer
+        self.schema_method = schema_validator
+        self.quality_method = quality_evaluator
+        self.reconciliation_method = reconciliation_evaluator
+        self.commit_evidence_method = commit_evidence_resolver
+        self._quality_evaluator = (
+            quality_evaluator if quality_evaluator is not None else NotNullDataQualityEvaluator(())
+        )
+        self._reconciliation_evaluator = (
+            reconciliation_evaluator if reconciliation_evaluator is not None
+            else CompositeReconciliationEvaluator(())
+        )
 
-    def _validate_execution(self, execution: PreparedBronzeExecution) -> None:
+    def validate_execution(self, execution: PreparedBronzeExecution) -> None:
+        """Check that the runtime was built for this configuration."""
         # Boundary pinning belongs to this invocation; all other configuration stays fixed.
         if execution.execution_spec.model_dump(exclude={"boundary"}) != (
             self._execution_spec.model_dump(exclude={"boundary"})
@@ -107,39 +135,46 @@ class ProducerRuntime:
     ) -> SourceBoundary:
         """Compute and source-pin a read selection using explicit control data."""
 
-        self._validate_execution(execution)
+        self.validate_execution(execution)
         spec = execution.execution_spec
-        selection = self._capture_method.build_boundary(spec, cursor, run_started_at)
+        selection = self.capture_method.build_boundary(
+            CaptureRequest.from_spec(spec), cursor, run_started_at,
+        )
         if spec.boundary is not None and selection != spec.boundary:
             raise ValueError("capture method changed the prepared source boundary")
-        boundary = self._reader.prepare_boundary(
-            spec.source_object_ref, selection,
-        )
-        if (boundary.lower_bound, boundary.upper_bound) != (
-            selection.lower_bound, selection.upper_bound,
-        ):
-            raise ValueError("reader changed the capture selection")
-        if selection.source_version is not None and boundary != selection:
-            raise ValueError("reader changed an already pinned source boundary")
-        ProducerExecutionSpec.model_validate(
+        if spec.read_mode == "CDC" and spec.boundary is not None:
+            return spec.boundary
+        try:
+            boundary = self.source_reader.prepare_boundary(spec.source_ref, selection)
+        except SourceReaderError as error:
+            raise ProducerRuntimeError(
+                error.code, "RESOLVE_BOUNDARY", retryable=error.retryable,
+            ) from error
+        if spec.read_mode != "CDC":
+            if (boundary.lower_bound, boundary.upper_bound) != (
+                selection.lower_bound, selection.upper_bound,
+            ):
+                raise ValueError("reader changed the capture selection")
+            if selection.source_version is not None and boundary != selection:
+                raise ValueError("reader changed an already pinned source boundary")
+        normalized = ProducerExecutionSpec.model_validate(
             spec.model_copy(update={"boundary": boundary}).model_dump()
-        )
-        return boundary
+        ).boundary
+        assert normalized is not None
+        return normalized
 
     def run(
         self,
         execution: PreparedBronzeExecution,
         *,
-        worker_id: str,
         source_boundary: SourceBoundary,
         user_metadata: str | None = None,
         before_publish: Callable[[], None] | None = None,
     ) -> ProducerRunResult:
         """Read, validate, append and reconcile; never access a control manager."""
 
-        worker_id = validate_worker_id(worker_id)
         spec: ProducerExecutionSpec | None = None
-        dataframe: object | None = None
+        dataframe: DataFrame | None = None
         source_read: SourceReadEvidence | None = None
         schema_result: SchemaValidationResult | None = None
         quality_result: QualityRunResult | None = None
@@ -151,7 +186,7 @@ class ProducerRuntime:
         try:
             spec = execution.execution_spec
 
-            self._validate_execution(execution)
+            self.validate_execution(execution)
             if user_metadata is not None and not isinstance(user_metadata, str):
                 raise TypeError("user_metadata must be a string or None")
 
@@ -162,11 +197,18 @@ class ProducerRuntime:
             spec = ProducerExecutionSpec.model_validate(
                 spec.model_copy(update={"boundary": boundary}).model_dump()
             )
+            boundary = spec.boundary
+            assert boundary is not None
             execution = execution.model_copy(update={"execution_spec": spec})
 
             stage = "READ_SOURCE"
-            read_result = self._reader.read(_source_read_request(spec))
-            _validate_read_result(spec, read_result.evidence)
+            read_args = _read_arguments(spec)
+            read_result = self.source_reader.read(spec.read_mode, **read_args)
+            if (
+                read_result.evidence.capture_mode != spec.read_mode
+                or read_result.evidence.arguments != read_args
+            ):
+                raise ProducerRuntimeError("SOURCE_EVIDENCE_IDENTITY_MISMATCH", stage, retryable=False)
             dataframe = read_result.dataframe
             persist = getattr(dataframe, "persist", None)
             if callable(persist):
@@ -176,14 +218,14 @@ class ProducerRuntime:
             source_read = SourceReadEvidence(
                 pipeline_run_id=execution.pipeline_run_id,
                 source_to_bronze_config_id=execution.source_to_bronze_config_id,
-                source_object_ref=spec.source_object_ref,
-                capture_mode=SourceCaptureMode(spec.capture_mode.value),
+                source_ref=spec.source_ref,
+                capture_mode=spec.read_mode,
                 boundary=boundary,
                 selected_rows=read_result.evidence.source_row_count,
             )
 
             stage = "VALIDATE_SCHEMA"
-            schema_result = self._schema_validator.validate(
+            schema_result = self.schema_method.validate(
                 dataframe,
                 spec.schema_policy,
                 run_id=execution.pipeline_run_id,
@@ -193,11 +235,13 @@ class ProducerRuntime:
                 or schema_result.source_to_bronze_config_id
                 not in (None, execution.source_to_bronze_config_id)
             ):
+                schema_result = None
                 raise ProducerRuntimeError("SCHEMA_EVIDENCE_IDENTITY_MISMATCH", stage, retryable=False)
             schema_result = schema_result.model_copy(
                 update={"source_to_bronze_config_id": execution.source_to_bronze_config_id}
             )
             if schema_result.schema_ref != spec.schema_policy.schema_ref:
+                schema_result = None
                 raise ProducerRuntimeError("SCHEMA_EVIDENCE_IDENTITY_MISMATCH", stage, retryable=False)
 
             if not schema_result.passed:
@@ -214,6 +258,7 @@ class ProducerRuntime:
                 or quality_result.source_to_bronze_config_id
                 not in (None, execution.source_to_bronze_config_id)
             ):
+                quality_result = None
                 raise ProducerRuntimeError("QUALITY_EVIDENCE_IDENTITY_MISMATCH", stage, retryable=False)
             quality_result = quality_result.model_copy(
                 update={"source_to_bronze_config_id": execution.source_to_bronze_config_id}
@@ -259,10 +304,10 @@ class ProducerRuntime:
                 before_publish()
 
             stage = "PUBLISH_BRONZE"
-            self._writer.write(
+            self.ingestion_method.write(
                 BronzeWriteRequest(
                     dataframe=quality_evaluation.valid_dataframe,
-                    target_table=spec.bronze_relation_ref,
+                    target_table=spec.bronze_target,
                     user_metadata=user_metadata,
                 )
             )
@@ -271,18 +316,18 @@ class ProducerRuntime:
             commit_evidence_status = CommitEvidenceStatus.NOT_REQUESTED
             if user_metadata is not None:
                 commit_evidence_status = CommitEvidenceStatus.UNAVAILABLE
-                if self._commit_evidence_resolver is not None:
+                if self.commit_evidence_method is not None:
                     stage = "RESOLVE_COMMIT_EVIDENCE"
                     try:
-                        commit_evidence = self._commit_evidence_resolver.resolve(
+                        commit_evidence = self.commit_evidence_method.resolve(
                             quality_evaluation.valid_dataframe,
-                            spec.bronze_relation_ref,
+                            spec.bronze_target,
                             user_metadata,
                         )
-                    except Exception:
-                        LOGGER.exception(
-                            "Bronze append succeeded but commit evidence lookup failed for %s",
-                            execution.pipeline_run_id,
+                    except Exception as error:
+                        LOGGER.warning(
+                            "Bronze append completed, with commit evidence unavailable for %s (%s)",
+                            execution.pipeline_run_id, type(error).__name__,
                         )
                     else:
                         delta_version = commit_evidence.delta_version
@@ -291,7 +336,7 @@ class ProducerRuntime:
             manifest = BronzeManifestResult(
                 pipeline_run_id=execution.pipeline_run_id,
                 source_to_bronze_config_id=execution.source_to_bronze_config_id,
-                bronze_relation_ref=spec.bronze_relation_ref,
+                bronze_target=spec.bronze_target,
                 completion_state=ManifestCompletionState.COMPLETE,
                 source_boundary_ref=boundary.source_boundary_ref,
                 delta_version=delta_version,
@@ -299,7 +344,7 @@ class ProducerRuntime:
                 published_rows=published_rows,
                 rejected_rows=rejected_rows,
                 target_commit_ref=(
-                    f"delta://{spec.bronze_relation_ref}#{delta_version}"
+                    f"delta://{spec.bronze_target}#{delta_version}"
                     if delta_version is not None
                     else None
                 ),
@@ -322,6 +367,7 @@ class ProducerRuntime:
                 or reconciliation_result.source_to_bronze_config_id
                 not in (None, execution.source_to_bronze_config_id)
             ):
+                reconciliation_result = None
                 raise ProducerRuntimeError(
                     "RECONCILIATION_EVIDENCE_IDENTITY_MISMATCH",
                     stage,
@@ -341,8 +387,6 @@ class ProducerRuntime:
             )
             result = _result(
                 execution,
-                worker_id,
-                spec,
                 status,
                 source_read,
                 schema_result,
@@ -350,18 +394,21 @@ class ProducerRuntime:
                 manifest,
                 reconciliation_result,
             )
-        except ProducerRuntimeError as error:
+        except (ProducerRuntimeError, SourceReaderError) as error:
+            diagnostic = (
+                error.as_contract()
+                if isinstance(error, ProducerRuntimeError)
+                else BronzeRunError(code=error.code, stage=stage, retryable=error.retryable)
+            )
             result = _result(
                 execution,
-                worker_id,
-                spec,
                 BronzeRunStatus.FAILED,
                 source_read,
                 schema_result,
                 quality_result,
                 manifest,
                 reconciliation_result,
-                error=error.as_contract(),
+                error=diagnostic,
             )
         except Exception:
             LOGGER.exception(
@@ -371,8 +418,6 @@ class ProducerRuntime:
             )
             result = _result(
                 execution,
-                worker_id,
-                spec,
                 BronzeRunStatus.FAILED,
                 source_read,
                 schema_result,
@@ -397,8 +442,10 @@ class ProducerRuntime:
 
 
 class ProducerRuntimeError(RuntimeError):
-    def __init__(self, code: str, stage: str, *, retryable: bool) -> None:
-        super().__init__(code)
+    def __init__(
+        self, code: str, stage: str, *, retryable: bool, detail: str | None = None,
+    ) -> None:
+        super().__init__(f"{code}: {detail}" if detail is not None else code)
         self.code = code
         self.stage = stage
         self.retryable = retryable
@@ -411,40 +458,19 @@ class ProducerRuntimeError(RuntimeError):
         )
 
 
-def _source_read_request(spec: ProducerExecutionSpec) -> SourceReadRequest:
-    if spec.boundary is None:
-        raise ValueError("source boundary must be resolved before reading")
-    read_plan = SourceReadPlan(
-        source_object=spec.source_object_ref,
-        capture_mode=ReaderCaptureMode(spec.capture_mode.value),
-        watermark_column=spec.watermark_column,
-    )
-    if spec.capture_mode is SourceCaptureMode.FULL:
-        return SourceReadRequest(
-            plan=read_plan,
-            boundary=SnapshotReadBoundary(source_version=spec.boundary.source_version),
-        )
-    return SourceReadRequest(
-        plan=read_plan,
-        boundary=WatermarkReadBoundary(
-            lower_bound=spec.boundary.lower_bound,
-            upper_bound=spec.boundary.upper_bound,
-            source_version=spec.boundary.source_version,
-        ),
-    )
-
-
-def _validate_read_result(spec: ProducerExecutionSpec, evidence: object) -> None:
-    source_object = getattr(evidence, "source_object", None)
-    capture_mode = getattr(evidence, "capture_mode", None)
-    boundary = getattr(evidence, "boundary", None)
-    expected_request = _source_read_request(spec)
-    if (
-        source_object != spec.source_object_ref
-        or str(capture_mode) != expected_request.plan.capture_mode.value
-        or boundary != expected_request.boundary
-    ):
-        raise ProducerRuntimeError("SOURCE_EVIDENCE_IDENTITY_MISMATCH", "READ_SOURCE", retryable=False)
+def _read_arguments(spec: ProducerExecutionSpec) -> dict[str, object]:
+    """Project managed configuration and any pinned bounds into reader keyword arguments."""
+    boundary = spec.boundary
+    args: dict[str, object] = {
+        "table_name": spec.source_ref,
+        "version": boundary.source_version if boundary is not None else None,
+    }
+    if spec.read_mode != "FULL":
+        args["lower_bound"] = boundary.lower_bound if boundary is not None else None
+        args["upper_bound"] = boundary.upper_bound if boundary is not None else None
+    if spec.read_mode == "WATERMARK":
+        args["watermark_column"] = spec.watermark_column
+    return args
 
 
 def _count_rows(dataframe: object) -> int:
@@ -456,8 +482,6 @@ def _count_rows(dataframe: object) -> int:
 
 def _result(
     execution: PreparedBronzeExecution,
-    worker_id: str,
-    spec: ProducerExecutionSpec | None,
     status: BronzeRunStatus,
     source_read: SourceReadEvidence | None,
     schema_validation: SchemaValidationResult | None,
@@ -479,7 +503,6 @@ def _result(
     return ProducerRunResult(
         pipeline_run_id=execution.pipeline_run_id,
         source_to_bronze_config_id=execution.source_to_bronze_config_id,
-        worker_id=worker_id,
         status=status,
         source_read=source_read,
         schema_validation=schema_validation,

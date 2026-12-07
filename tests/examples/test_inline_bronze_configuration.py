@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from examples import ingest_delta_sharing_execution_group_to_bronze as launcher
 from enterprise_fabric_framework.control_plane import SqlBronzeControlPlaneManager
 from enterprise_fabric_framework.orchestration import BronzeExecutionSettings
-from enterprise_fabric_framework.producer_api import ExecutionGroupStatus, SourceCaptureMode
+from enterprise_fabric_framework.producer_api import ExecutionGroupStatus
 from tests.control_plane.test_sql_bronze_manager import _Database
 from tests.examples.test_ingest_delta_sharing_execution_group_to_bronze import (
     _custom_dependencies, _run_launcher, _spark_module,
@@ -19,7 +19,7 @@ from tests.helpers import execution_template, prepared_execution
 
 def configuration(database):
     return prepared_execution(database.plan).execution_spec.model_copy(update={
-        "source_object_ref": "share.dev.customers", "bronze_relation_ref": "bronze_dev.customers",
+        "source_ref": "share.dev.customers", "bronze_relation_ref": "bronze_dev.customers",
     })
 
 
@@ -131,7 +131,7 @@ def test_unregistered_watermark_config_gets_cursor_lease_and_advances_progress(m
     database.cursor_state = None
     manager = SqlBronzeControlPlaneManager(database.connect)
     dependencies, components = _custom_dependencies(database.plan)
-    plan = execution_template(capture_mode=SourceCaptureMode.WATERMARK)
+    plan = execution_template(read_mode="WATERMARK")
     plan.lease_resource_keys = ()
     spec = prepared_execution(plan).execution_spec
     result = _run_launcher(monkeypatch, BronzeExecutionSettings(

@@ -115,7 +115,10 @@ class SparkSqlDataQualityEvaluator(DataQualityEvaluator):
                 ).alias("quarantined_rows"),
             )
         )
-        counts = dataframe.agg(*aggregate_columns).first().asDict()
+        aggregate = dataframe.agg(*aggregate_columns).first()
+        if aggregate is None:
+            raise RuntimeError("Spark quality aggregation returned no result row")
+        counts = aggregate.asDict()
         rule_results = tuple(
             QualityRuleResult(
                 rule_id=rule.rule_id,

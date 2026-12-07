@@ -37,15 +37,13 @@ def test_two_tables_receive_distinct_bound_runtimes_and_reuse_configured_readers
     database.configuration_rows = [database.configuration_row, {
         **database.configuration_row,
         "source_to_bronze_config_id": "producer-102",
-        "dataset_id": "products",
-        "source_reader_name": "other_reader",
-        "source_object_ref": "share.partner.products",
+        "source_reader": "other_reader",
+        "source_ref": "share.partner.products",
         "bronze_relation_ref": "bronze.products",
-        "capture_mode": "WATERMARK",
+        "read_mode": "WATERMARK",
         "capture_method_ref": "watermark@1",
         "watermark_column": "modified_at",
         "watermark_initial_value": "2026-01-01T00:00:00Z",
-        "bronze_representation": "SNAPSHOT",
         "bronze_writer_ref": "delta_snapshot@1",
     }]
     manager = SqlBronzeControlPlaneManager(database.connect)
@@ -75,8 +73,8 @@ def test_two_tables_receive_distinct_bound_runtimes_and_reuse_configured_readers
     assert len(built) == 2 and built[0] is not built[1]
     assert built[0]._reader is first.source_reader
     assert built[1]._reader is second.source_reader
-    assert built[0]._capture_method.capture_mode.value == "FULL"
-    assert built[1]._capture_method.capture_mode.value == "WATERMARK"
+    assert built[0]._capture_method.capture_mode == "FULL"
+    assert built[1]._capture_method.capture_mode == "WATERMARK"
     assert built[0]._writer is first.writer.writer
     assert built[1]._writer is second.writer.writer
     assert first.source_reader.read_count == second.source_reader.read_count == 1
@@ -95,7 +93,7 @@ def test_one_builder_failure_does_not_claim_that_table_or_stop_later_tables(monk
         **database.configuration_row, "bronze_writer_ref": "missing@1",
     }, {
         **database.configuration_row,
-        "source_to_bronze_config_id": "producer-102", "dataset_id": "products",
+        "source_to_bronze_config_id": "producer-102",
     }]
     manager = SqlBronzeControlPlaneManager(database.connect)
     dependencies, components = _custom_dependencies(database.plan)

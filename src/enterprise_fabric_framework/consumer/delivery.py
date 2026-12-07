@@ -15,7 +15,6 @@ class BronzeToSilverConfig(JsonContract):
     schema_version: Literal[1] = 1
     bronze_to_silver_config_id: str = Field(min_length=1)
     dataset_id: str = Field(min_length=1)
-    contract_version: int = Field(ge=1)
     bronze_relation_ref: str = Field(min_length=1)
     silver_relation_ref: str = Field(min_length=1)
     checkpoint_ref: str = Field(min_length=1)

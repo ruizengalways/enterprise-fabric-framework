@@ -89,7 +89,9 @@ gaps, and missing source versions. Record each adapter's live verification separ
 - Exercise schema rejection, quality reporting and reconciliation failure. Confirm table
   identities agree across schema, quality, manifest, reconciliation and terminal evidence. Confirm
   the manifest and reconciliation use the same `batch_ref` as the stored candidate cursor.
-  Compare replay of equal evidence with a conflicting replay.
+  Replay identical manifest, table and group results. Verify unchanged stored JSON and audit
+  counts, then change a result field and confirm a conflict at each boundary. See
+  [Bronze field names and replay](../architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#bronze-field-names-and-replay).
 - Perform a later deliberate overlapping Run and verify the ordinary append can add duplicate rows.
 - Induce failures before manifest recording and after manifest recording. Use available Delta
   history to investigate an uncertain append. Verify that a recorded manifest survives subsequent

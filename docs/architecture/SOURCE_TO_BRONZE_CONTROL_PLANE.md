@@ -129,6 +129,26 @@ For a deployment-specific profile, start from the [packaged SQL files](../../src
 Keep each operation name, bound parameter and returned field expected by the manager. Map your
 physical table names to those projections and preserve the state and transaction rules below.
 
+### Bronze field names and replay
+
+Use the current field names in custom SQL projections, prepared configurations and serialized
+Bronze evidence. If your physical columns use the previous names, alias them in the query.
+
+| Previous Bronze name | Current field |
+|---|---|
+| `source_reader_name` | `source_reader` |
+| `source_object_ref` | `source_ref` |
+| `bronze_writer_ref` | `bronze_writer` |
+| `bronze_relation_ref` | `bronze_target` |
+
+Deploy the Python contracts and the manifest, table and group result SQL files together.
+Each operation compares one SHA-256 digest of its canonical JSON against the stored digest.
+An identical replay returns without a second write. Different content under the same key
+raises a conflict, including payloads that differ only in a previous field name.
+The change leaves historical rows untouched. Finish any pending evidence replay with its
+original profile before switching. Verify the existing SQL and Delta evidence before any
+new physical append. The Silver prototype has its own field names.
+
 ## Cursor and delivery invariants
 
 The [batch reader contract](SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers) owns the mode and policy vocabulary.

@@ -7,7 +7,7 @@ from enum import StrEnum
 import re
 from typing import Annotated, Literal, Self
 
-from pydantic import AliasChoices, AfterValidator, ConfigDict, Field, JsonValue, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, JsonValue, model_validator
 from pydantic.dataclasses import dataclass
 
 from enterprise_fabric_framework.contracts import (
@@ -118,20 +118,10 @@ class ProducerExecutionSpec(JsonContract):
     """Immutable source, target, policy and rule configuration for one table execution."""
 
     schema_version: Literal[1] = 1
-    source_reader: str = Field(
-        min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$",
-        validation_alias=AliasChoices("source_reader", "source_reader_name"),
-    )
-    bronze_writer: CapabilityRef = Field(
-        validation_alias=AliasChoices("bronze_writer", "bronze_writer_ref"),
-    )
-    source_ref: str = Field(
-        min_length=1, pattern=r"\S", validation_alias=AliasChoices("source_ref", "source_object_ref"),
-    )
-    bronze_target: str = Field(
-        min_length=1, pattern=r"\S",
-        validation_alias=AliasChoices("bronze_target", "bronze_relation_ref"),
-    )
+    source_reader: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$")
+    bronze_writer: CapabilityRef
+    source_ref: str = Field(min_length=1, pattern=r"\S")
+    bronze_target: str = Field(min_length=1, pattern=r"\S")
     read_mode: ReadMode
     reader_options: SourceOptions = Field(default_factory=dict)
     features: BronzeFeatures = Field(default_factory=BronzeFeatures)
@@ -200,9 +190,7 @@ class SourceReadEvidence(JsonContract):
     schema_version: Literal[1] = 1
     pipeline_run_id: str = Field(min_length=1)
     source_to_bronze_config_id: str = Field(min_length=1)
-    source_ref: str = Field(
-        min_length=1, validation_alias=AliasChoices("source_ref", "source_object_ref"),
-    )
+    source_ref: str = Field(min_length=1)
     read_mode: ReadMode
     batch_ref: BatchRef
     selected_rows: int | None = Field(default=None, ge=0)
@@ -213,9 +201,7 @@ class BronzeManifestResult(JsonContract):
     schema_version: Literal[1] = 1
     pipeline_run_id: str = Field(min_length=1)
     source_to_bronze_config_id: str = Field(min_length=1)
-    bronze_target: str = Field(
-        min_length=1, validation_alias=AliasChoices("bronze_target", "bronze_relation_ref"),
-    )
+    bronze_target: str = Field(min_length=1)
     completion_state: ManifestCompletionState
     batch_ref: BatchRef
     delta_version: int | None = Field(default=None, ge=0)

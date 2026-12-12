@@ -335,3 +335,69 @@ def test_registered_selection_and_allocation_rollback(live_manager):
     assert live_manager._sql.fetch_one(
         "SELECT pipeline_run_id FROM control.pipeline_run WHERE orchestrator_run_id = :id", {"id": prefix},
     ) is None
+
+
+def test_manifest_table_and_group_replay_require_exact_payload(live_manager, config, spark):
+    """Exercise all three SQL replay gates using evidence from one completed public run."""
+    class Orders(JdbcReader):
+        def snapshot(self, table_name):
+            return spark.sql("SELECT timestamp '2026-01-01 00:00:00' AS updated_at, 1L AS order_id")
+
+    reader = Orders(spark, url="jdbc:test", username="user", password="fixture")
+    specs = live_manager.load_configurations(
+        source_to_bronze_config_ids=[config],
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    prepared = live_manager.prepare_execution(specs)
+    outcome = run_bronze_group(live_manager, prepared, resolve_reader=lambda _: reader)
+    assert outcome.status == "SUCCEEDED", outcome.to_json()
+    result, = outcome.run_results
+    table, = prepared.executions
+    manifest = result.manifest
+    changed = manifest.model_copy(update={"delta_version": 42})
+    changed_result = result.model_copy(update={"manifest": changed})
+    changed_group = outcome.model_copy(update={"run_results": (changed_result,)})
+
+    def record_manifest(value):
+        live_manager.record_bronze_manifest_result(table, value)
+
+    run = {"run": prepared.pipeline_run_id}
+    for relation, column, record, value, conflict, message in (
+        ("source_to_bronze_manifest", "payload_hash", record_manifest, manifest, changed, "manifest"),
+        ("source_to_bronze_run", "result_payload_hash", live_manager.record_bronze_run_result,
+         result, changed_result, "terminal-result"),
+        ("pipeline_run", "result_payload_hash", live_manager.record_execution_group_result,
+         outcome, changed_group, "execution-group"),
+    ):
+        query = f"SELECT result_json, {column} AS digest FROM control.{relation} WHERE pipeline_run_id = :run"
+        original = live_manager._sql.fetch_one(query, run)
+        assert original["result_json"] == value.to_json()
+        record(type(value).from_json(value.to_json()))
+        with pytest.raises(Exception, match=f"Conflicting {message} replay"):
+            record(conflict)
+        assert live_manager._sql.fetch_one(query, run) == original
+
+        # Simulate a row stored by a pre-cutover deployment, including its original SQL hash.
+        legacy = value.to_json().replace('"bronze_target":', '"bronze_relation_ref":')
+        if relation != "source_to_bronze_manifest":
+            legacy = legacy.replace('"source_ref":', '"source_object_ref":')
+        live_manager._sql.execute(f"""
+            DECLARE @old nvarchar(max) = :legacy;
+            UPDATE control.{relation}
+            SET result_json = @old, {column} = CONVERT(char(64), HASHBYTES('SHA2_256', CONVERT(varbinary(max), @old)), 2)
+            WHERE pipeline_run_id = :run
+        """, run | {"legacy": legacy})
+        with pytest.raises(Exception, match=f"Conflicting {message} replay"):
+            record(value)
+        assert live_manager._sql.fetch_one(query, run)["result_json"] == legacy
+
+    events = live_manager._sql.fetch_all("""
+        SELECT event_type, COUNT(*) AS total FROM control.source_to_bronze_audit_event
+        WHERE pipeline_run_id = :run AND event_type IN ('BRONZE_MANIFEST_RECORDED', 'BRONZE_RUN_TERMINAL')
+        GROUP BY event_type
+    """, run)
+    assert {row["event_type"]: row["total"] for row in events} == {
+        "BRONZE_MANIFEST_RECORDED": 1, "BRONZE_RUN_TERMINAL": 1,
+    }
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config).row_version == 1
+    assert spark.table(config).count() == 1

@@ -2,7 +2,7 @@
 
 审查日期为 2026-12-12。初次审查基于当时的工作区。后续验证记录见各项，尚未进行平台验收。行号用于定位审查时的实现，后续以函数名为准。
 
-**从第 01 项开始，每次完成一项就勾选并附上 PR 或验收记录。** 当前下一步为 **03.4 核查旧字段别名与终态重放哈希**。
+**从第 01 项开始，每次完成一项就勾选并附上 PR 或验收记录。** 当前下一步为 **03.5 简化 ReadCapabilities**。
 第 02 项包含单会话可选 staging，第 01–06 项交付三段式部署，
 第 07 项用复合游标验证扩展性，第 08 项只在需要跨 Spark 会话拆表时推进。
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
@@ -389,9 +389,14 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
   - 验证记录　迁移前 246 项可收集、10 个模块导入失败。Python 3.13 Docker 迁移后无排除参数，
     收集 353 项。默认环境 347 项通过，6 项需要数据库或 Spark。独立 PostgreSQL、SQL Server 与 Spark/Delta
     环境下整套一次运行 353 项全部通过，零跳过。测试目录 Ruff 检查通过。
-- [ ] 03.4 单独核查[旧字段别名](../src/enterprise_fabric_framework/producer/contracts.py#L104)及
-  [终态多套哈希](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/record_bronze_run_result.sql#L8)。
-  覆盖 manifest、表、组三处重放。01B 的 managed 读取模式直接切换，不另建兼容层。
+- [x] 03.4 移除 Bronze 的四个旧字段别名和三处 SQL 重放时的兼容哈希。
+  [字段映射和切换说明](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#bronze-field-names-and-replay)
+  包含自定义 SQL 的调整方法。Silver 原型与 03.9 的平台运行标识保持原样。
+  [真实 SQL 重放测试](../tests/control_plane/test_checkpoint_sql_server.py)从公开入口生成一批证据，
+  验证 manifest、表、组均可重放相同内容，拒绝不同内容及历史字段格式的哈希，
+  核对审计事件、checkpoint 版本和 Bronze 行数均未重复增加。
+  Docker 集成环境一次运行 360 项通过。随后新增 2 项嵌套证据旧字段测试，默认环境 355 项通过，
+  7 项需要集成环境，均已在前述集成运行通过。Ruff 与改动的 Python 源文件类型检查通过。
 
 ### 第二批 · 逐个精简插件接口和重复字段
 

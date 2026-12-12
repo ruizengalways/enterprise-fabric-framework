@@ -165,3 +165,18 @@ def test_profile_rejects_invalid_operations(tmp_path, name, content):
     (tmp_path / name).write_text(content)
     with pytest.raises(ValueError, match="invalid|blank"):
         LocalDevSqlBronzeControlPlaneManager("Server=fixture", sql_statements_directory=tmp_path)
+
+
+@pytest.mark.parametrize("current,retired", [
+    ("source_reader", "source_reader_name"), ("source_ref", "source_object_ref"),
+])
+def test_company_sql_must_project_current_column_names(current, retired):
+    row = dict(source_to_bronze_config_id="orders", source_reader="crm_jdbc", source_ref="dbo.orders",
+               read_mode="FULL", bronze_target="bronze.orders", bronze_writer="delta_event_log@1",
+               reader_options_json="{}")
+    row[retired] = row.pop(current)
+    manager = sql_manager()
+    fetch = Mock(side_effect=[[row], [], [], []])
+    with patch.object(manager._sql, "read_consistently", side_effect=lambda load: load(fetch)):
+        with pytest.raises(ValueError, match=current):
+            manager.load_configurations("daily")

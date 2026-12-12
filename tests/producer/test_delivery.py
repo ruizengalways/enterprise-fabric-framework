@@ -110,3 +110,35 @@ def test_execution_spec_rejects_unsupported_bronze_quarantine_action() -> None:
         ProducerExecutionSpec.model_validate(
             {**execution.execution_spec.model_dump(), "quality_rules": rules}
         )
+
+
+@pytest.mark.parametrize("current,retired", [
+    ("source_reader", "source_reader_name"),
+    ("source_ref", "source_object_ref"),
+    ("bronze_writer", "bronze_writer_ref"),
+    ("bronze_target", "bronze_relation_ref"),
+])
+def test_frozen_spec_requires_current_field_names(current, retired):
+    spec = prepared_execution().execution_spec
+    assert ProducerExecutionSpec.from_json(spec.to_json()) == spec
+    payload = spec.model_dump()
+    payload[retired] = payload.pop(current)
+    with pytest.raises(ValidationError, match=current):
+        ProducerExecutionSpec.model_validate(payload)
+
+
+@pytest.mark.parametrize("current,retired", [
+    ("source_ref", "source_object_ref"),
+    ("bronze_target", "bronze_relation_ref"),
+])
+def test_table_evidence_rejects_retired_nested_keys(current, retired):
+    identity = dict(pipeline_run_id="run", source_to_bronze_config_id="orders", batch_ref="batch://" + "a"*64)
+    result = ProducerRunResult.model_validate({
+        "pipeline_run_id": "run", "source_to_bronze_config_id": "orders", "status": "SUCCEEDED",
+        "source_read": dict(**identity, source_ref="dbo.orders", read_mode="FULL"),
+        "manifest": dict(**identity, bronze_target="bronze.orders", completion_state="COMPLETE"),
+    })
+    assert ProducerRunResult.from_json(result.to_json()) == result
+    legacy = result.to_json().replace(f'"{current}":', f'"{retired}":')
+    with pytest.raises(ValidationError, match=current):
+        ProducerRunResult.from_json(legacy)

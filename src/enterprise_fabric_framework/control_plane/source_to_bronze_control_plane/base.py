@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
 
-from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from enterprise_fabric_framework.contracts import canonical_json
 from enterprise_fabric_framework.producer.contracts import (
@@ -62,9 +62,9 @@ class _SqlRow(BaseModel):
 
 class _ExecutionConfigurationRow(_SqlRow):
     source_to_bronze_config_id: SqlText
-    source_reader: SqlText = Field(validation_alias=AliasChoices("source_reader", "source_reader_name"))
+    source_reader: SqlText
     bronze_writer: SqlText
-    source_ref: SqlText = Field(validation_alias=AliasChoices("source_ref", "source_object_ref"))
+    source_ref: SqlText
     bronze_target: SqlText
     read_mode: ReadMode
     schema_ref: SqlText | None = None

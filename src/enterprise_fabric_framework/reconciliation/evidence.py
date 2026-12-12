@@ -5,7 +5,8 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
+from pydantic.dataclasses import dataclass
 
 from enterprise_fabric_framework.contracts import EvidenceRef, JsonContract
 
@@ -16,10 +17,13 @@ class ReconciliationStatus(StrEnum):
     PASSED = "PASSED"
     WARNING = "WARNING"
     FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
 
 
-class ReconciliationEvidence(JsonContract):
-    schema_version: Literal[1] = 1
+@dataclass(frozen=True, kw_only=True, config=ConfigDict(extra="forbid"))
+class ReconciliationEvidence:
+    """Inputs to one evaluator call."""
+
     input_rows: int | None = Field(default=None, ge=0)
     output_rows: int | None = Field(default=None, ge=0)
     rejected_rows: int | None = Field(default=0, ge=0)

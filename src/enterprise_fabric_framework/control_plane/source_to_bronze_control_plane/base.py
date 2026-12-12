@@ -4,32 +4,29 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence, Set
-from datetime import datetime
+from hashlib import sha256
 import json
 import logging
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 from uuid import uuid4
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field
 
 from enterprise_fabric_framework.contracts import canonical_json
-from enterprise_fabric_framework.producer.capture.sql_server_cdc import (
-    SQL_SERVER_CDC_CURSOR_REF,
-    sql_server_lsn,
-)
 from enterprise_fabric_framework.producer.contracts import (
-    DEFAULT_CAPTURE_METHOD_REFS,
+    BronzeFeatures,
     BronzeManifestResult,
-    CaptureMode,
+    Checkpoint,
+    CursorPosition,
     ExecutionGroupResult,
-    ManifestCompletionState,
+    OrchestrationContext,
     ProducerExecutionSpec,
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     ProducerRunResult,
-    SourceBoundary,
-    SourceCursor,
+    PinnedReadPlan,
+    ReadPlan,
 )
 from enterprise_fabric_framework.quality import FrozenQualityRule, QualityRunResult
 from enterprise_fabric_framework.reconciliation import (
@@ -43,7 +40,7 @@ from enterprise_fabric_framework.schema import (
     SchemaValidationResult,
 )
 
-from ..sql_executor import SqlCommand, SqlExecutor, SqlParameters
+from ..sql_executor import FetchRows, SqlCommand, SqlExecutor, SqlParameters
 from . import core
 from .sql_statements import load_sql_statements
 
@@ -69,20 +66,18 @@ class _ExecutionConfigurationRow(_SqlRow):
     source_ref: SqlText = Field(validation_alias=AliasChoices("source_ref", "source_object_ref"))
     bronze_target: SqlText
     read_mode: SqlText = Field(validation_alias=AliasChoices("read_mode", "capture_mode"))
-    schema_ref: SqlText
-    schema_mode: SchemaMode
-    schema_columns_json: SqlText
-    watermark_column: str | None = None
-    watermark_initial_value: str | None = None
-    watermark_lookback_seconds: int = Field(default=0, ge=0, strict=True)
-    quality_rules_json: SqlText
-    reconciliation_rules_json: SqlText
+    schema_ref: SqlText | None = None
+    schema_mode: SchemaMode | None = None
+    schema_columns_json: SqlText | None = None
+    reader_options_json: SqlText
+    quality_rules_json: SqlText = "[]"
+    reconciliation_rules_json: SqlText = "[]"
 
 
-class _SourceCursorRow(_SqlRow):
-    cursor_schema_ref: str | None = None
-    cursor_payload_json: str | None = None
-    row_version: int = Field(ge=0)
+class _CheckpointRow(_SqlRow):
+    cursor_schema_ref: SqlText
+    cursor_payload_json: SqlText
+    row_version: int = Field(gt=0, strict=True)
 
 
 class BronzeControlPlaneManager(ABC):
@@ -118,22 +113,19 @@ class BronzeControlPlaneManager(ABC):
             LOGGER.info("%s health check returned %s", type(self).__name__, healthy)
         return healthy
 
-    @property
-    def result_handler(self):
-        """Route evidence through this manager by default."""
-        return self
-
     def load_configurations(
         self,
         execution_group_id: str | None = None,
         *,
         source_to_bronze_config_ids: Sequence[str] | None = None,
+        features: BronzeFeatures = BronzeFeatures(),
     ) -> dict[str, ProducerExecutionSpec]:
         """Load active configurations for a group, exact IDs, or their intersection.
 
         Args:
             execution_group_id: Optional enabled group identifier.
             source_to_bronze_config_ids: Optional nonempty sequence of unique IDs.
+            features: Project and freeze metadata only for the enabled modules.
 
         Returns:
             A dictionary keyed by configuration ID. This operation only reads metadata.
@@ -153,19 +145,32 @@ class BronzeControlPlaneManager(ABC):
             if execution_group_id is not None
             else "load_configuration_by_ids"
         )
-        rows = self._sql.fetch_all(
-            self._statements[operation],
-            {
+
+        def read_selected(fetch: FetchRows) -> dict[str, dict[str, object]]:
+            rows = fetch(self._statements[operation], {
                 "execution_group_id": execution_group_id,
                 "config_ids_json": canonical_json(ids) if ids is not None else None,
-            },
-        )
+            })
+            selected = {key: dict(row) for key, row in core.select_rows(rows, ids).items()}
+            selection = {"config_ids_json": canonical_json(list(selected))}
+            for enabled, module_query in (
+                (features.schema_enabled, "load_schema_policies"),
+                (features.data_quality, "load_quality_rules"),
+                (features.reconciliation, "load_reconciliation_rules"),
+            ):
+                if enabled:
+                    for policy in fetch(self._statements[module_query], selection):
+                        config_id = str(policy["source_to_bronze_config_id"])
+                        selected[config_id].update(policy)
+            return selected
+
+        selected = self._sql.read_consistently(read_selected)
         configurations: dict[str, ProducerExecutionSpec] = {}
         errors: list[str] = []
-        for config_id, row in core.select_rows(rows, ids).items():
+        for config_id, row in selected.items():
             try:
                 configurations[config_id] = _execution_spec(
-                    _ExecutionConfigurationRow.model_validate(row),
+                    _ExecutionConfigurationRow.model_validate(row), features,
                 )
             except ValueError as error:
                 errors.append(f"{config_id}: {error}")
@@ -178,6 +183,7 @@ class BronzeControlPlaneManager(ABC):
         configurations: Mapping[str, ProducerExecutionSpec | Mapping[str, object]],
         *,
         execution_group_id: str | None = None,
+        orchestration_context: OrchestrationContext | None = None,
         fabric_pipeline_run_id: str | None = None,
         fabric_operation_id: str | None = None,
         verbose: bool = True,
@@ -188,8 +194,9 @@ class BronzeControlPlaneManager(ABC):
         Args:
             configurations: Nonempty mapping returned by configuration loading.
             execution_group_id: Optional group used to select the configurations.
-            fabric_pipeline_run_id: Optional external Fabric Pipeline lineage.
-            fabric_operation_id: Optional external Fabric operation lineage.
+            orchestration_context: Optional external orchestrator and run identifiers.
+            fabric_pipeline_run_id: Legacy Fabric Pipeline run ID.
+            fabric_operation_id: Legacy Fabric activity or notebook run ID.
             verbose: Log the prepared Run and number of table executions.
             source_reader_names: Configured reader names to validate before allocation.
 
@@ -212,6 +219,7 @@ class BronzeControlPlaneManager(ABC):
             fabric_pipeline_run_id,
             fabric_operation_id,
             source_reader_names,
+            orchestration_context=orchestration_context,
         )
         self._sql.execute_fetch_all(
             self._statements["allocate_execution_group"],
@@ -242,155 +250,111 @@ class BronzeControlPlaneManager(ABC):
     def _write(self, operation: str, data: SqlParameters) -> int:
         return self._sql.execute_batch(self.write_list(self._statements[operation], data))
 
-    def build_commit_metadata(self, execution: PreparedBronzeExecution) -> str:
+    def build_commit_metadata(self, execution: PreparedBronzeExecution, *, batch_ref: str) -> str:
         """Generate opaque metadata for one physical append invocation."""
         return canonical_json(
             {
                 "schema_version": 1,
                 "operation_marker": f"append-{uuid4().hex}",
+                "batch_ref": batch_ref,
                 "pipeline_run_id": execution.pipeline_run_id,
                 "source_to_bronze_config_id": execution.source_to_bronze_config_id,
             }
         )
 
-    def handle_run_result(
-        self,
-        result: ProducerRunResult,
-        execution: PreparedBronzeExecution,
+    def mark_bronze_run_running(
+        self, *, pipeline_run_id: str, source_to_bronze_config_id: str, requires_checkpoint: bool,
     ) -> None:
-        """Persist validated diagnostic and terminal evidence for the table execution."""
-        identity = (execution.pipeline_run_id, execution.source_to_bronze_config_id)
-        if (result.pipeline_run_id, result.source_to_bronze_config_id) != identity:
-            raise ValueError("producer result identity does not match the prepared execution")
-        schema = result.schema_validation
-        if (
-            schema is not None
-            and schema.schema_ref != execution.execution_spec.schema_policy.schema_ref
-        ):
-            raise ValueError("schema evidence does not match the prepared execution")
-        evidence = (schema, result.quality, result.reconciliation)
-        if any(
-            (item.pipeline_run_id, item.source_to_bronze_config_id) != identity
-            for item in evidence
-            if item is not None
-        ):
-            raise ValueError("producer evidence identity does not match the prepared execution")
-        if schema is not None:
-            self.record_schema_result(schema)
-        if result.quality is not None:
-            self.record_quality_result(result.quality)
-        if result.reconciliation is not None:
-            self.record_reconciliation_result(result.reconciliation)
-        self.record_bronze_run_result(result)
+        """Transition a prepared table run to RUNNING exactly once."""
+        self._sql.execute_fetch_all(
+            self._statements["mark_bronze_run_running"],
+            {
+                "pipeline_run_id": pipeline_run_id,
+                "source_to_bronze_config_id": source_to_bronze_config_id,
+                "requires_checkpoint": int(requires_checkpoint),
+            },
+            validate=lambda rows: _validate_claim(rows, source_to_bronze_config_id),
+        )
 
-    def claim_bronze_run(self, execution: PreparedBronzeExecution) -> SourceCursor:
-        """Claim the table once and return its committed checkpoint, or an empty FULL cursor."""
-        cursor = SourceCursor()
-        conflict = False
+    def fetch_source_checkpoint(self, *, source_to_bronze_config_id: str) -> Checkpoint | None:
+        """Read the last committed position, if any."""
+        row = self._sql.fetch_one(
+            self._statements["fetch_source_checkpoint"],
+            {"source_to_bronze_config_id": source_to_bronze_config_id},
+        )
+        if row is None:
+            return None
+        stored = _CheckpointRow.model_validate(row)
+        return Checkpoint(
+            position=CursorPosition(
+                schema_ref=stored.cursor_schema_ref, payload=json.loads(stored.cursor_payload_json),
+            ),
+            row_version=stored.row_version,
+        )
 
+    def pin_read_plan(
+        self, *, pipeline_run_id: str, source_to_bronze_config_id: str,
+        plan: ReadPlan, expected_row_version: int,
+    ) -> PinnedReadPlan:
+        # Revalidate at the persistence boundary, including the size of nested JSON.
+        plan = ReadPlan.model_validate(plan.model_dump(mode="json"))
+        identity = {
+            "pipeline_run_id": pipeline_run_id,
+            "source_to_bronze_config_id": source_to_bronze_config_id,
+            "expected_row_version": expected_row_version,
+            "plan": plan.model_dump(mode="json"),
+        }
+        digest = sha256(canonical_json(identity).encode("utf-8")).hexdigest()
+        pinned = PinnedReadPlan(batch_ref=f"batch://{digest}", plan=plan)
+        self._write("pin_read_plan", {
+            "payload_json": canonical_json({**identity, "batch_ref": pinned.batch_ref}),
+        })
+        return pinned
+
+    def record_captured_batch(
+        self, *, pipeline_run_id: str, source_to_bronze_config_id: str,
+        batch_ref: str, next_position: CursorPosition | None,
+    ) -> None:
+        candidate = next_position.model_dump(mode="json") if next_position is not None else None
+        if candidate is not None:
+            CursorPosition.model_validate(candidate)
+        self._write("record_captured_batch", {
+            "payload_json": canonical_json({
+                "pipeline_run_id": pipeline_run_id,
+                "source_to_bronze_config_id": source_to_bronze_config_id,
+                "batch_ref": batch_ref,
+                "next_position": candidate,
+            }),
+        })
+
+    def commit_checkpoint(
+        self, *, pipeline_run_id: str, source_to_bronze_config_id: str, batch_ref: str,
+    ) -> None:
+        """Commit the already recorded position for a published and reconciled batch."""
         def validate(rows: tuple[dict[str, object], ...]) -> None:
-            nonlocal cursor, conflict
             if len(rows) != 1:
-                raise RuntimeError("control plane must return one claim result")
-            result = rows[0]
-            match result.get("claim_status"):
-                case "CONFLICT":
-                    conflict = True
-                    return
-                case "ALREADY_CLAIMED":
-                    raise core.BronzeRunAlreadyClaimedError(
-                        f"Table execution {execution.source_to_bronze_config_id!r} is not PREPARED"
-                    )
-                case "CLAIMED":
-                    pass
-                case _:
-                    raise RuntimeError("control plane returned an invalid claim status")
-            expected_owner = (
-                execution.pipeline_run_id if execution.execution_spec.uses_cursor else None
-            )
-            if result["lease_owner_pipeline_run_id"] != expected_owner:
-                raise RuntimeError("checkpoint lease owner does not match the claimed execution")
-            row = _SourceCursorRow.model_validate(result)
-            cursor_payload = (
-                json.loads(row.cursor_payload_json) if row.cursor_payload_json is not None else {}
-            )
-            if not isinstance(cursor_payload, dict):
-                raise ValueError("source cursor payload must be a JSON object")
-            cursor = SourceCursor(
-                cursor_schema_ref=row.cursor_schema_ref,
-                cursor_payload=cursor_payload,
-                row_version=row.row_version,
-            )
-            if not execution.execution_spec.uses_cursor and cursor.row_version != 0:
-                raise RuntimeError("FULL execution must receive an empty checkpoint")
+                raise RuntimeError("control plane must return one checkpoint commit result")
+            status = rows[0].get("commit_status")
+            if status == "VERSION_CONFLICT":
+                raise core.CheckpointVersionConflictError(source_to_bronze_config_id)
+            if status != "COMMITTED":
+                raise RuntimeError("control plane returned an invalid checkpoint commit status")
 
         self._sql.execute_fetch_all(
-            self._statements["claim_bronze_run"],
-            {"payload_json": canonical_json(_execution_identity(execution))},
+            self._statements["commit_checkpoint"],
+            {
+                "pipeline_run_id": pipeline_run_id,
+                "source_to_bronze_config_id": source_to_bronze_config_id,
+                "batch_ref": batch_ref,
+            },
             validate=validate,
         )
-        if conflict:
-            raise core.LeaseConflictError(
-                f"Table execution {execution.source_to_bronze_config_id!r} is deferred"
-            )
-        return cursor
-
-    def resolve_source_boundary(
-        self,
-        execution: PreparedBronzeExecution,
-        cursor: SourceCursor,
-        boundary: SourceBoundary,
-    ) -> SourceBoundary:
-        """Persist a selection and return the first boundary pinned for this Run.
-
-        Args:
-            execution: The claimed table.
-            cursor: Current cursor state, or an empty cursor for FULL.
-            boundary: The proposed selection after source metadata enrichment.
-
-        Returns:
-            The durable boundary for this pipeline and configuration.
-
-        Raises:
-            SourceBoundaryConflictError: The saved boundary used a different cursor version.
-            RuntimeError: The SQL profile did not return a persisted boundary.
-        """
-        payload = canonical_json(
-            {
-                "schema_version": 1,
-                "pipeline_run_id": execution.pipeline_run_id,
-                "source_to_bronze_config_id": execution.source_to_bronze_config_id,
-                "cursor_row_version": cursor.row_version,
-                "boundary": boundary.model_dump(mode="json"),
-            }
-        )
-        row = self._sql.execute_fetch_one(
-            self._statements["record_source_boundary"], {"payload_json": payload}
-        )
-        return core.resolve_boundary(row, cursor)
 
     def record_schema_result(self, result: SchemaValidationResult) -> None:
         self._write("record_schema_result", {"payload_json": result.to_json()})
 
     def record_quality_result(self, result: QualityRunResult) -> None:
         self._write("record_quality_result", {"payload_json": result.to_json()})
-
-    def renew_checkpoint_lease(self, execution: PreparedBronzeExecution) -> None:
-        """Extend an active checkpoint lease owned by this Run."""
-
-        def validate(rows: tuple[dict[str, object], ...]) -> None:
-            if not rows:
-                raise core.LeaseConflictError("Checkpoint lease is expired or owned by another Run")
-            if len(rows) != 1 or (
-                rows[0]["source_to_bronze_config_id"] != execution.source_to_bronze_config_id
-            ):
-                raise RuntimeError("control plane renewed the wrong checkpoint lease")
-
-        self._sql.execute_fetch_all(
-            self._statements["renew_checkpoint_lease"],
-            {"payload_json": canonical_json(_execution_identity(execution))},
-            validate=validate,
-        )
 
     def record_bronze_manifest_result(
         self,
@@ -406,112 +370,41 @@ class BronzeControlPlaneManager(ABC):
             raise ValueError("manifest identity does not match the prepared execution")
         self._write("record_bronze_manifest_result", {"payload_json": result.to_json()})
 
-    def record_reconciliation_result(self, result: ReconciliationResult) -> None:
-        self._write("record_reconciliation_result", {"payload_json": result.to_json()})
-
-    def advance_source_cursor(
-        self,
-        execution: PreparedBronzeExecution,
-        cursor: SourceCursor,
-        boundary: SourceBoundary,
-        manifest: BronzeManifestResult,
-        reconciliation_result: ReconciliationResult,
-    ) -> None:
-        """Commit the cursor and release its lease after successful reconciliation.
-
-        Args:
-            execution: The claimed incremental table.
-            cursor: The state used to calculate the pinned selection.
-            boundary: The pinned selection read by Spark.
-            manifest: The completed publication for this selection.
-            reconciliation_result: Successful reconciliation for this table.
-
-        Raises:
-            ValueError: Publication or reconciliation evidence does not match.
-            Exception: SQL rejects the ownership, cursor version, or durable evidence.
-        """
-        identity = (execution.pipeline_run_id, execution.source_to_bronze_config_id)
-        mode = execution.execution_spec.read_mode
-        if (
-            not execution.execution_spec.uses_cursor
-            or boundary.upper_bound is None
-            or (manifest.pipeline_run_id, manifest.source_to_bronze_config_id) != identity
-            or manifest.completion_state is not ManifestCompletionState.COMPLETE
-            or manifest.source_boundary_ref != boundary.source_boundary_ref
-            or (
-                reconciliation_result.pipeline_run_id,
-                reconciliation_result.source_to_bronze_config_id,
-            )
-            != identity
-            or not reconciliation_result.passed
-        ):
-            raise ValueError("cursor advancement requires matching publication and reconciliation")
-        if mode == "CDC":
-            if boundary.source_version is None:
-                raise ValueError("CDC cursor requires a capture instance identity")
-            cursor_schema_ref = SQL_SERVER_CDC_CURSOR_REF
-            cursor_payload = {
-                "source_version": boundary.source_version,
-                "lsn": sql_server_lsn(boundary.upper_bound),
-            }
-        else:
-            cursor_schema_ref = cursor.cursor_schema_ref or "cursor.source_version@1"
-            cursor_payload = {
-                "source_version": boundary.source_version,
-                "watermark": boundary.upper_bound,
-            }
-        self.record_reconciliation_result(reconciliation_result)
-        payload = canonical_json(
-            {
-                "schema_version": 1,
-                "pipeline_run_id": execution.pipeline_run_id,
-                "source_to_bronze_config_id": execution.source_to_bronze_config_id,
-                "delta_version": manifest.delta_version,
-                "source_boundary_ref": boundary.source_boundary_ref,
-                "cursor_schema_ref": cursor_schema_ref,
-                "cursor_payload": cursor_payload,
-                "expected_row_version": cursor.row_version,
-            }
-        )
-        self._write("advance_source_cursor", {"payload_json": payload})
+    def record_reconciliation_result(self, result: ReconciliationResult, *, batch_ref: str) -> None:
+        payload = result.model_dump(mode="json") | {"batch_ref": batch_ref}
+        self._write("record_reconciliation_result", {"payload_json": canonical_json(payload)})
 
     def record_bronze_run_result(self, result: ProducerRunResult) -> None:
         self._write("record_bronze_run_result", {"payload_json": result.to_json()})
-
-    def release_checkpoint_lease(self, execution: PreparedBronzeExecution) -> None:
-        """Clear the checkpoint lease if it still belongs to this Run."""
-        self._write(
-            "release_checkpoint_lease",
-            {"payload_json": canonical_json(_execution_identity(execution))},
-        )
 
     def record_execution_group_result(self, result: ExecutionGroupResult) -> None:
         self._write("record_execution_group_result", {"payload_json": result.to_json()})
 
 
-def _execution_identity(execution: PreparedBronzeExecution) -> dict[str, str]:
-    return {
-        "pipeline_run_id": execution.pipeline_run_id,
-        "source_to_bronze_config_id": execution.source_to_bronze_config_id,
-    }
+def _validate_claim(rows: tuple[dict[str, object], ...], config_id: str) -> None:
+    if len(rows) != 1:
+        raise RuntimeError("control plane must return one claim result")
+    if rows[0].get("claim_status") == "ALREADY_CLAIMED":
+        raise core.BronzeRunAlreadyClaimedError(f"Table execution {config_id!r} is not PREPARED")
+    if rows[0].get("claim_status") != "CLAIMED":
+        raise RuntimeError("control plane returned an invalid claim status")
 
 
 def _execution_spec(
-    row: _ExecutionConfigurationRow,
+    row: _ExecutionConfigurationRow, features: BronzeFeatures,
 ) -> ProducerExecutionSpec:
-    if row.read_mode not in DEFAULT_CAPTURE_METHOD_REFS:
-        expected = ", ".join(DEFAULT_CAPTURE_METHOD_REFS)
-        raise ValueError(f"invalid read_mode {row.read_mode!r}; expected {expected}")
-    read_mode = cast(CaptureMode, row.read_mode)
-    columns = tuple(
-        FrozenSchemaColumn.model_validate(item)
-        for item in _json_array(row.schema_columns_json, "schema_columns_json")
-    )
-    schema_policy = FrozenSchemaPolicy(
-        schema_ref=row.schema_ref,
-        mode=row.schema_mode,
-        columns=columns,
-    )
+    schema_policy = None
+    if row.schema_ref is not None:
+        if row.schema_mode is None or row.schema_columns_json is None:
+            raise ValueError("schema policy requires a mode and columns")
+        schema_policy = FrozenSchemaPolicy(
+            schema_ref=row.schema_ref,
+            mode=row.schema_mode,
+            columns=tuple(
+                FrozenSchemaColumn.model_validate(item)
+                for item in _json_array(row.schema_columns_json, "schema_columns_json")
+            ),
+        )
     quality_rules = tuple(
         FrozenQualityRule.model_validate(item)
         for item in _json_array(row.quality_rules_json, "quality_rules_json")
@@ -525,15 +418,9 @@ def _execution_spec(
         bronze_writer=row.bronze_writer,
         source_ref=row.source_ref,
         bronze_target=row.bronze_target,
-        read_mode=read_mode,
-        watermark_column=row.watermark_column,
-        watermark_initial_value=(
-            datetime.fromisoformat(row.watermark_initial_value)
-            if row.watermark_initial_value is not None
-            else None
-        ),
-        watermark_lookback_seconds=row.watermark_lookback_seconds,
-        boundary=None,
+        read_mode=row.read_mode,
+        reader_options=json.loads(row.reader_options_json),
+        features=features,
         schema_policy=schema_policy,
         quality_rules=quality_rules,
         reconciliation_rules=reconciliation_rules,

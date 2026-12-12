@@ -1,28 +1,22 @@
-"""Storage-independent Bronze selection, preparation, and boundary replay."""
+"""Storage-independent Bronze selection and preparation."""
 
 from collections.abc import Mapping, Sequence, Set
-import json
 from uuid import uuid4
 
 from enterprise_fabric_framework.producer.contracts import (
+    OrchestrationContext,
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     ProducerExecutionSpec,
-    SourceBoundary,
-    SourceCursor,
 )
-
-
-class LeaseConflictError(RuntimeError):
-    """The Run could not acquire or renew its checkpoint lease."""
 
 
 class BronzeRunAlreadyClaimedError(RuntimeError):
     """The table execution can no longer transition from PREPARED to RUNNING."""
 
 
-class SourceBoundaryConflictError(RuntimeError):
-    """A persisted boundary was captured against a different cursor version."""
+class CheckpointVersionConflictError(RuntimeError):
+    """The checkpoint changed after the batch's read plan was pinned."""
 
 
 def validate_identifier(value: object, field: str) -> str:
@@ -34,19 +28,20 @@ def validate_identifier(value: object, field: str) -> str:
 def validate_selection(
     group_id: str | None,
     config_ids: Sequence[str] | None,
+    *, ids_field: str = "source_to_bronze_config_ids",
 ) -> tuple[str, ...] | None:
     if group_id is not None:
         validate_identifier(group_id, "execution_group_id")
     if config_ids is None:
         if group_id is None:
-            raise ValueError("provide execution_group_id or source_to_bronze_config_ids")
+            raise ValueError(f"provide execution_group_id or {ids_field}")
         return None
     if (
         isinstance(config_ids, (str, bytes))
         or not isinstance(config_ids, Sequence)
         or not config_ids
     ):
-        raise ValueError("source_to_bronze_config_ids must be a nonempty sequence of IDs")
+        raise ValueError(f"{ids_field} must be a nonempty sequence of IDs")
     ids = tuple(config_ids)
     for config_id in ids:
         validate_identifier(config_id, "configuration ID")
@@ -89,6 +84,8 @@ def prepare_group(
     fabric_pipeline_run_id: str | None,
     fabric_operation_id: str | None,
     source_reader_names: Set[str] | None,
+    *,
+    orchestration_context: OrchestrationContext | None = None,
 ) -> PreparedExecutionGroup:
     for field, value in (
         ("execution_group_id", execution_group_id),
@@ -97,6 +94,14 @@ def prepare_group(
     ):
         if value is not None:
             validate_identifier(value, field)
+    if fabric_pipeline_run_id is not None or fabric_operation_id is not None:
+        if orchestration_context is not None:
+            raise ValueError("provide either orchestration_context or legacy Fabric IDs")
+        orchestration_context = OrchestrationContext(
+            orchestrator="fabric",
+            run_id=fabric_pipeline_run_id,
+            step_run_id=fabric_operation_id,
+        )
     if not isinstance(configurations, Mapping) or not configurations:
         raise ValueError("configurations must be a nonempty mapping")
     validated = {}
@@ -116,11 +121,17 @@ def prepare_group(
         validated[config_id] = spec
 
     pipeline_run_id = f"pipeline-{uuid4().hex}"
+    fabric_context = (
+        orchestration_context
+        if orchestration_context is not None and orchestration_context.orchestrator == "fabric"
+        else None
+    )
     return PreparedExecutionGroup(
         execution_group_id=execution_group_id,
         pipeline_run_id=pipeline_run_id,
-        fabric_pipeline_run_id=fabric_pipeline_run_id,
-        fabric_operation_id=fabric_operation_id,
+        orchestration_context=orchestration_context,
+        fabric_pipeline_run_id=fabric_context.run_id if fabric_context else None,
+        fabric_operation_id=fabric_context.step_run_id if fabric_context else None,
         executions=tuple(
             PreparedBronzeExecution(
                 pipeline_run_id=pipeline_run_id,
@@ -133,10 +144,15 @@ def prepare_group(
 
 
 def allocation_document(group: PreparedExecutionGroup) -> dict[str, object]:
+    context = group.orchestration_context
     return {
         "schema_version": group.schema_version,
         "pipeline_run_id": group.pipeline_run_id,
         "execution_group_id": group.execution_group_id,
+        "orchestrator": context.orchestrator if context else None,
+        "orchestrator_run_id": context.run_id if context else None,
+        "orchestrator_step_run_id": context.step_run_id if context else None,
+        # Retain legacy payload keys for existing company SQL profiles.
         "fabric_pipeline_run_id": group.fabric_pipeline_run_id,
         "fabric_operation_id": group.fabric_operation_id,
         "executions": [item.model_dump(mode="json") for item in group.executions],
@@ -151,22 +167,3 @@ def validate_allocation(
     allocated = [row["source_to_bronze_config_id"] for row in rows]
     if len(allocated) != len(expected) or set(allocated) != expected:
         raise RuntimeError("control plane did not allocate every prepared configuration")
-
-
-def resolve_boundary(row: Mapping[str, object] | None, cursor: SourceCursor) -> SourceBoundary:
-    if row is None or not isinstance(boundary_json := row.get("source_boundary_json"), str):
-        raise RuntimeError("control plane did not return the persisted source boundary")
-    version = row.get("source_boundary_cursor_row_version")
-    try:
-        if isinstance(version, bool) or not isinstance(version, (int, str, bytes, bytearray)):
-            raise ValueError
-        cursor_version = int(version)
-    except ValueError:
-        raise SourceBoundaryConflictError(
-            "persisted source boundary has no captured cursor version"
-        ) from None
-    if cursor_version != cursor.row_version:
-        raise SourceBoundaryConflictError(
-            "persisted source boundary was captured against a different cursor version"
-        )
-    return SourceBoundary.model_validate(json.loads(boundary_json))

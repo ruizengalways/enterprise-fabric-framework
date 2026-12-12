@@ -6,9 +6,8 @@ from .source_to_bronze_control_plane import (
     BronzeRunAlreadyClaimedError,
     FabricLocalDevSqlBronzeControlPlaneManager,
     FabricNotebookSqlBronzeControlPlaneManager,
-    LeaseConflictError,
+    CheckpointVersionConflictError,
     LocalDevSqlBronzeControlPlaneManager,
-    SourceBoundaryConflictError,
     build_source_to_bronze_control_manager,
 )
 from .sql_executor import SqlCommand, SqlExecutor
@@ -18,10 +17,9 @@ __all__ = [
     "BronzeRunAlreadyClaimedError",
     "FabricLocalDevSqlBronzeControlPlaneManager",
     "FabricNotebookSqlBronzeControlPlaneManager",
-    "LeaseConflictError",
+    "CheckpointVersionConflictError",
     "LocalDevSqlBronzeControlPlaneManager",
     "SilverControlPlaneManager",
-    "SourceBoundaryConflictError",
     "SqlCommand",
     "SqlExecutor",
     "build_source_to_bronze_control_manager",

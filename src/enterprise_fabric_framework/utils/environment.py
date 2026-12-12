@@ -24,7 +24,7 @@ def read_env_bool(environment: Mapping[str, str], name: str, *, default: bool) -
     value = environment.get(name)
     if value is None:
         return default
-    value = value.lower()
+    value = value.strip().lower()
     if value in {"1", "on", "t", "true", "y", "yes"}:
         return True
     if value in {"0", "off", "f", "false", "n", "no"}:

@@ -48,27 +48,13 @@ workspace items are outside this milestone. Metadata cannot select arbitrary Pyt
 
 One retained append-only Bronze relation may feed independent Silver v1 and v2 configurations.
 Each consumer owns a distinct target and may progress independently. Producer
-plans, manifests, cursors, and leases never contain Silver progress and the producer does not fan
+plans, manifests and cursors never contain Silver progress and the producer does not fan
 out or coordinate Silver versions.
 
 ## Extension model
 
-A per-table composition function resolves concrete components and constructs a lightweight runtime
-for each table attempt. The data runtime receives those fixed components and control-derived
-values, not a manager, component-selection resolver or reader mapping.
-Outer orchestration owns leases, cursor reads/updates and result persistence. Team control-table
-adaptation stays in individual manager methods or SQL mappings returning standard contracts.
-
-
-Company-specific implementations subclass the published abstract boundaries and extend or replace
-the resolver in the package that owns that implementation type. Each package publishes its own
-stable, business-neutral implementation references. Credentials are
-resolved at runtime from Fabric Environment or Variable Library bindings and are never frozen in
-execution context. Metadata cannot name Python modules or implementation classes. Capture policies calculate read selections independently of transport; readers obtain source
-metadata and execute those selections. The default timestamp watermark policy uses a configured
-initial value, configurable lookback, and UTC run start as its ceiling. The launcher selects
-the default capture algorithm by mode. Deployments can compose custom policies through the
-runtime builder. `SourceReaderResolver` uses an explicit mapping of source reader names to classes
-in `producer/readers/reader_resolver.py`. Add new resolver-supported readers to that mapping. The
-deployment supplies connection parameters. The resolver validates the read mode and lazily reuses
-one instance per reader name. Launchers can also provide reader instances directly.
+Each source reader interprets its configured mode, validates the reader options, plans a bounded
+batch, and returns a Spark DataFrame with any candidate checkpoint position. Runtime handles
+Spark validation and publication. Orchestration persists the run evidence and committed position.
+Deployment code binds registered reader names to configured reader instances. Credentials stay
+in the runtime connection bindings. See the [managed reader contract](architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers).

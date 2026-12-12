@@ -1,4 +1,4 @@
-/* Bronze schema-validation evidence. Apply after 001_source_to_bronze.sql. */
+/* Bronze schema-validation evidence. Apply after 002_source_to_bronze_control.sql. */
 IF OBJECT_ID(N'control.source_to_bronze_schema_result', N'U') IS NULL
 CREATE TABLE control.source_to_bronze_schema_result (
     pipeline_run_id nvarchar(128) NOT NULL,

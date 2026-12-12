@@ -32,7 +32,7 @@ PostgreSQL check starts Spark, which resolves the PostgreSQL JDBC driver from Ma
 | `usgs` | `UsgsApiReader.health()` checks the public USGS version endpoint without a Spark session. |
 | `api-url` | Set `SOURCE_TEST_API_URL` to the provider's HTTP(S) health URL reachable from the runner. |
 
-The [reader health contract](../../../docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#capture-policies-and-readers)
+The [reader health contract](../../../docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers)
 describes the reader checks. The catalog shows the health endpoints. SSE and WebSocket checks
 close the connection after the handshake. For host Python, install `.[event-readers]` to use
 `WikimediaSseReader` or `CoinbaseWebSocketReader`.

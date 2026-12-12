@@ -1,18 +1,12 @@
-"""Resolve configured source readers by deployment name and requested read mode."""
+"""Resolve named reader factories supplied by the deployment."""
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
 
-from .jdbc_reader import JdbcReader
 from .reader import SourceReader
-
-_READER_TYPES: dict[str, type[SourceReader]] = {
-    "local_postgres_jdbc": JdbcReader,
-}
 
 
 class ReaderResolutionError(ValueError):
-    """A configured reader name or requested read mode cannot be resolved."""
+    """A configured reader name cannot be resolved."""
 
     def __init__(self, code: str, detail: str) -> None:
         super().__init__(detail)
@@ -20,33 +14,16 @@ class ReaderResolutionError(ValueError):
 
 
 class SourceReaderResolver:
-    """Create one reader lazily per configured name using the explicit class mapping."""
+    """Create and reuse one reader per configured deployment name."""
 
-    def __init__(self, reader_options: Mapping[str, Mapping[str, Any]]) -> None:
-        self._reader_options = {name: dict(options) for name, options in reader_options.items()}
+    def __init__(self, factories: Mapping[str, Callable[[], SourceReader]]) -> None:
+        self._factories = dict(factories)
         self._readers: dict[str, SourceReader] = {}
 
-    @property
-    def reader_names(self) -> frozenset[str]:
-        return frozenset(_READER_TYPES.keys() & self._reader_options.keys())
-
-    def resolve(self, read_mode: str, source_reader: str) -> SourceReader:
-        reader_type = _READER_TYPES.get(source_reader)
-        if reader_type is None:
-            raise ReaderResolutionError(
-                "UNKNOWN_SOURCE_READER", f"reader {source_reader!r} is not in the reader mapping"
-            )
-        if read_mode.lower() not in reader_type.supported_capture_modes:
-            raise ReaderResolutionError(
-                "READER_CAPTURE_MODE_UNSUPPORTED",
-                f"reader {source_reader!r} ({reader_type.__name__}) does not support {read_mode}",
-            )
-        options = self._reader_options.get(source_reader)
-        if options is None:
-            raise ReaderResolutionError(
-                "SOURCE_READER_NOT_CONFIGURED",
-                f"reader {source_reader!r} has no connection settings",
-            )
-        if source_reader not in self._readers:
-            self._readers[source_reader] = reader_type(**options)
-        return self._readers[source_reader]
+    def resolve(self, name: str) -> SourceReader:
+        factory = self._factories.get(name)
+        if factory is None:
+            raise ReaderResolutionError("UNKNOWN_SOURCE_READER", f"no reader configured for {name!r}")
+        if name not in self._readers:
+            self._readers[name] = factory()
+        return self._readers[name]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 import logging
@@ -16,6 +16,12 @@ from enterprise_fabric_framework.consumer.delivery import (
 )
 from enterprise_fabric_framework.contracts import canonical_json
 
+from ..source_to_bronze_control_plane.core import validate_selection
+from ..connection_factory import (
+    fabric_device_code_connection_factory,
+    fabric_notebook_connection_factory,
+    local_sql_connection_factory,
+)
 from ..sql_executor import SqlExecutor
 
 LOGGER = logging.getLogger(__name__)
@@ -37,16 +43,18 @@ def default_silver_sql() -> SilverSqlStatements:
 SELECT c.bronze_to_silver_config_id, c.dataset_id,
        c.bronze_relation_ref, c.silver_relation_ref, c.checkpoint_ref, c.load_strategy
 FROM metadata.bronze_to_silver_config c
-JOIN metadata.execution_group g ON g.execution_group_id=c.execution_group_id
-WHERE g.execution_group_id=:execution_group_id AND g.enabled=1 AND c.enabled=1
+WHERE c.enabled=1
+  AND (:execution_group_id IS NULL OR EXISTS (
+      SELECT 1 FROM metadata.execution_group g WHERE g.execution_group_id=c.execution_group_id
+      AND g.execution_group_id=:execution_group_id AND g.enabled=1))
+  AND (:config_ids_json IS NULL OR c.bronze_to_silver_config_id IN
+      (SELECT value FROM OPENJSON(:config_ids_json)))
 ORDER BY c.bronze_to_silver_config_id
 """,
         load_dependencies="""
 SELECT d.bronze_to_silver_config_id, d.source_to_bronze_config_id
 FROM metadata.bronze_to_silver_dependency d
-JOIN metadata.bronze_to_silver_config c
-  ON c.bronze_to_silver_config_id=d.bronze_to_silver_config_id
-WHERE c.execution_group_id=:execution_group_id AND c.enabled=1
+WHERE d.bronze_to_silver_config_id IN (SELECT value FROM OPENJSON(:config_ids_json))
 ORDER BY d.bronze_to_silver_config_id, d.source_to_bronze_config_id
 """,
         load_upstream_results="""
@@ -88,10 +96,22 @@ class SilverControlPlaneManager:
         self._sql = SqlExecutor(connection_factory)
         self._statements = statements or default_silver_sql()
 
+    @classmethod
+    def from_connection_string(cls, mode: str, connection_string: str) -> SilverControlPlaneManager:
+        factories = {
+            "FABRIC": fabric_notebook_connection_factory,
+            "DEV_FABRIC_SQL": fabric_device_code_connection_factory,
+            "DEV_LOCAL_SQL": local_sql_connection_factory,
+        }
+        if mode not in factories:
+            raise ValueError(f"Unsupported control-plane mode {mode!r}")
+        return cls(factories[mode](connection_string))
+
     def prepare_execution(
         self,
-        execution_group_id: str,
+        execution_group_id: str | None = None,
         *,
+        bronze_to_silver_config_ids: Sequence[str] | None = None,
         upstream_bronze_run_id: str | None = None,
         ignore_dependencies: bool = False,
         verbose: bool = True,
@@ -116,12 +136,9 @@ class SilverControlPlaneManager:
             >>> [(item.config.bronze_to_silver_config_id, item.status) for item in group.executions]
             [('customer_silver', 'READY')]
         """
-        if (
-            not isinstance(execution_group_id, str)
-            or not execution_group_id.strip()
-            or len(execution_group_id) > 128
-        ):
-            raise ValueError("execution_group_id must be nonblank and at most 128 characters")
+        requested = validate_selection(
+            execution_group_id, bronze_to_silver_config_ids, ids_field="bronze_to_silver_config_ids",
+        )
         if upstream_bronze_run_id is not None and (
             not isinstance(upstream_bronze_run_id, str)
             or not upstream_bronze_run_id.strip()
@@ -130,11 +147,20 @@ class SilverControlPlaneManager:
             raise ValueError("upstream_bronze_run_id must be nonblank and at most 128 characters")
         if any(type(value) is not bool for value in (ignore_dependencies, verbose)):
             raise ValueError("preparation flags must be booleans")
-        parameters = {"execution_group_id": execution_group_id}
+        parameters = {
+            "execution_group_id": execution_group_id,
+            "config_ids_json": canonical_json(requested) if requested is not None else None,
+        }
         rows = self._sql.fetch_all(self._statements.load_configuration, parameters)
         if not rows:
             raise LookupError("execution group has no enabled Silver configurations")
-        dependency_rows = self._sql.fetch_all(self._statements.load_dependencies, parameters)
+        selected_ids = [str(row["bronze_to_silver_config_id"]) for row in rows]
+        if requested is not None and set(requested) != set(selected_ids):
+            raise LookupError("requested Silver configurations are missing, disabled, or outside the group")
+        dependency_rows = self._sql.fetch_all(
+            self._statements.load_dependencies,
+            {**parameters, "config_ids_json": canonical_json(selected_ids)},
+        )
         dependencies: dict[str, list[str]] = {}
         for row in dependency_rows:
             dependencies.setdefault(str(row["bronze_to_silver_config_id"]), []).append(

@@ -6,10 +6,9 @@ from collections.abc import Mapping
 import re
 from typing import Any
 
-from enterprise_fabric_framework.producer.contracts import SourceBoundary
-
 from .connection_health import ConnectionHealth, ConnectionHealthStatus
-from .reader import DataFrame, SourceReader, validate_watermark_parameters
+from .reader import DataFrame, validate_watermark_parameters
+from .timestamp_table_reader import TimestampTableReader
 
 
 _JDBC_TABLE_REF = re.compile(
@@ -18,10 +17,8 @@ _JDBC_TABLE_REF = re.compile(
 _RESERVED_OPTIONS = frozenset({"dbtable", "password", "query", "url", "user"})
 
 
-class JdbcReader(SourceReader):
+class JdbcReader(TimestampTableReader):
     """Read JDBC snapshots or bounded watermark ranges through Spark."""
-
-    supported_capture_modes = {"full": "read_full", "watermark": "read_watermark"}
 
     def __init__(
         self,
@@ -133,12 +130,6 @@ class JdbcReader(SourceReader):
             connector_type=type(self).__name__,
             status=ConnectionHealthStatus.HEALTHY,
         )
-
-    def prepare_boundary(self, source_object: str, boundary: SourceBoundary) -> SourceBoundary:
-        """JDBC cannot supply or honor a source-version identity."""
-        if boundary.source_version is not None:
-            raise ValueError("JDBC reader does not support source-version reads")
-        return boundary
 
 def _validate_table_ref(table_ref: str) -> str:
     if not isinstance(table_ref, str) or not _JDBC_TABLE_REF.fullmatch(table_ref):

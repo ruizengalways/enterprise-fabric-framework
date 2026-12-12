@@ -1,0 +1,3 @@
+SELECT cursor_schema_ref, cursor_payload AS cursor_payload_json, row_version
+FROM control.source_to_bronze_checkpoint
+WHERE source_to_bronze_config_id = :source_to_bronze_config_id;

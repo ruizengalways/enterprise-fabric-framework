@@ -1,56 +1,28 @@
+from unittest.mock import Mock
+
 import pytest
 
-from enterprise_fabric_framework.producer.readers import (
-    JdbcReader,
-    ReaderResolutionError,
-    SourceReaderResolver,
-)
+from enterprise_fabric_framework.producer.readers import ReaderResolutionError, SourceReader, SourceReaderResolver
 
 
-def test_reader_resolver_selects_the_mapped_class_and_reuses_it_across_modes():
-    resolver = SourceReaderResolver(
-        {
-            "local_postgres_jdbc": {
-                "spark": object(),
-                "url": "jdbc:postgresql://localhost/orders",
-                "username": "test",
-                "password": "fixture",
-            },
-        }
-    )
+def test_resolver_constructs_reader_once_from_the_deployment_factory():
+    reader = SourceReader()
+    factory = Mock(return_value=reader)
+    resolver = SourceReaderResolver({"custom_orders": factory})
+    factory.assert_not_called()
 
-    reader = resolver.resolve("FULL", "local_postgres_jdbc")
-
-    assert isinstance(reader, JdbcReader)
-    assert resolver.reader_names == {"local_postgres_jdbc"}
-    assert resolver.resolve("WATERMARK", "local_postgres_jdbc") is reader
+    assert resolver.resolve("custom_orders") is reader
+    assert resolver.resolve("custom_orders") is reader
+    factory.assert_called_once_with()
 
 
-@pytest.mark.parametrize(
-    ("read_mode", "name", "error_code"),
-    [
-        ("FULL", "unknown", "UNKNOWN_SOURCE_READER"),
-        ("CDC", "local_postgres_jdbc", "READER_CAPTURE_MODE_UNSUPPORTED"),
-    ],
-)
-def test_reader_resolver_rejects_invalid_selection_before_creating_a_reader(
-    read_mode, name, error_code
-):
-    resolver = SourceReaderResolver({"local_postgres_jdbc": {"password": ""}, "unknown": {}})
+def test_resolver_reports_an_unregistered_reader_without_instantiating_other_readers():
+    factory = Mock()
+    resolver = SourceReaderResolver({"configured": factory})
 
-    assert resolver.reader_names == {"local_postgres_jdbc"}
+    with pytest.raises(ReaderResolutionError) as error:
+        resolver.resolve("missing")
 
-    with pytest.raises(ReaderResolutionError) as raised:
-        resolver.resolve(read_mode, name)
-
-    assert raised.value.code == error_code
-    assert name in str(raised.value)
-
-
-def test_mapped_reader_requires_deployment_connection_settings():
-    resolver = SourceReaderResolver({})
-
-    with pytest.raises(ReaderResolutionError) as raised:
-        resolver.resolve("FULL", "local_postgres_jdbc")
-
-    assert raised.value.code == "SOURCE_READER_NOT_CONFIGURED"
+    assert error.value.code == "UNKNOWN_SOURCE_READER"
+    assert "missing" in str(error.value)
+    factory.assert_not_called()

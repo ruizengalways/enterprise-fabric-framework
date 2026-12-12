@@ -28,8 +28,8 @@ ENV EFB_ENV_FILE=/opt/fabric-dev/runtime.env \
     PYTHONPATH=/workspace \
     PYTHONDONTWRITEBYTECODE=1 \
     SPARK_LOCAL_IP=127.0.0.1 \
-    SPARK_MASTER=local[2] \
-    PYSPARK_SUBMIT_ARGS="--jars /opt/fabric-dev/jars/delta-spark.jar,/opt/fabric-dev/jars/delta-storage.jar,/opt/fabric-dev/jars/mssql-jdbc.jar,/opt/fabric-dev/jars/postgresql.jar \
+    PYSPARK_SUBMIT_ARGS="--master local[2] \
+      --jars /opt/fabric-dev/jars/delta-spark.jar,/opt/fabric-dev/jars/delta-storage.jar,/opt/fabric-dev/jars/mssql-jdbc.jar,/opt/fabric-dev/jars/postgresql.jar \
       --conf spark.sql.catalogImplementation=hive \
       --conf spark.driver.extraJavaOptions=-Dderby.system.home=/home/developer/spark-data \
       --conf spark.sql.warehouse.dir=/home/developer/spark-data/warehouse \

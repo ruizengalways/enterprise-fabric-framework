@@ -5,12 +5,14 @@ DECLARE @pipeline_run_id nvarchar(128) = JSON_VALUE(@payload_json, '$.pipeline_r
 DECLARE @group_id nvarchar(128) = JSON_VALUE(@payload_json, '$.execution_group_id');
 
 INSERT control.pipeline_run (
-    pipeline_run_id, execution_group_id, status, fabric_pipeline_run_id, fabric_operation_id
+    pipeline_run_id, execution_group_id, status,
+    orchestrator, orchestrator_run_id, orchestrator_step_run_id
 )
 VALUES (
     @pipeline_run_id, @group_id, N'PREPARED',
-    JSON_VALUE(@payload_json, '$.fabric_pipeline_run_id'),
-    JSON_VALUE(@payload_json, '$.fabric_operation_id')
+    JSON_VALUE(@payload_json, '$.orchestrator'),
+    JSON_VALUE(@payload_json, '$.orchestrator_run_id'),
+    JSON_VALUE(@payload_json, '$.orchestrator_step_run_id')
 );
 INSERT control.source_to_bronze_run (
     pipeline_run_id, source_to_bronze_config_id, source_ref, source_reader,

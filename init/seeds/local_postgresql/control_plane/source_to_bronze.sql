@@ -1,0 +1,44 @@
+SET XACT_ABORT ON;
+BEGIN TRANSACTION;
+
+IF NOT EXISTS (
+    SELECT 1 FROM metadata.execution_group WITH (UPDLOCK, HOLDLOCK)
+    WHERE execution_group_id = N'local_postgresql'
+)
+    INSERT metadata.execution_group (execution_group_id, execution_group_name)
+    VALUES (N'local_postgresql', N'Local PostgreSQL');
+
+INSERT metadata.source_to_bronze_config (
+    source_to_bronze_config_id, source_to_bronze_config_name, execution_group_id,
+    source_reader, source_ref, read_mode, bronze_target, bronze_writer, reader_options_json
+)
+SELECT v.config_id, v.config_name, N'local_postgresql',
+       N'local_postgres_jdbc', v.source_ref, v.read_mode, v.target, N'delta_event_log@1',
+       CASE WHEN v.read_mode = N'WATERMARK'
+           THEN N'{"watermark_column":"updated_at","initial_watermark_utc":"2000-01-01T00:00:00Z","lookback_seconds":0}'
+           ELSE N'{}' END
+FROM (VALUES
+    (N'local_postgresql_full', N'Local PostgreSQL full', N'public.customer', N'FULL',
+     N'bronze_local_postgresql_full'),
+    (N'local_postgresql_watermark', N'Local PostgreSQL watermark', N'public.customer_soft_delete',
+     N'WATERMARK', N'bronze_local_postgresql_watermark')
+) v(config_id, config_name, source_ref, read_mode, target)
+WHERE NOT EXISTS (
+    SELECT 1 FROM metadata.source_to_bronze_config c WHERE c.source_to_bronze_config_id = v.config_id
+);
+
+INSERT metadata.source_to_bronze_schema_policy (
+    source_to_bronze_config_id, schema_ref, schema_mode, schema_columns_json
+)
+SELECT v.config_id, v.schema_ref, N'STRICT', v.columns_json
+FROM (VALUES
+    (N'local_postgresql_full', N'local_postgresql_customer@1',
+     N'[{"name":"customer_id","data_type":"bigint","nullable":true},{"name":"status","data_type":"string","nullable":true},{"name":"updated_at","data_type":"timestamp","nullable":true}]'),
+    (N'local_postgresql_watermark', N'local_postgresql_customer_soft_delete@1',
+     N'[{"name":"customer_id","data_type":"bigint","nullable":true},{"name":"status","data_type":"string","nullable":true},{"name":"updated_at","data_type":"timestamp","nullable":true},{"name":"is_deleted","data_type":"boolean","nullable":true}]')
+) v(config_id, schema_ref, columns_json)
+WHERE NOT EXISTS (
+    SELECT 1 FROM metadata.source_to_bronze_schema_policy p WHERE p.source_to_bronze_config_id = v.config_id
+);
+
+COMMIT TRANSACTION;

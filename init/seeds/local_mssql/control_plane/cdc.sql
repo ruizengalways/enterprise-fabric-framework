@@ -5,21 +5,25 @@ IF NOT EXISTS (
     SELECT 1 FROM metadata.execution_group WITH (UPDLOCK, HOLDLOCK)
     WHERE execution_group_id = N'local_mssql_cdc'
 )
-    INSERT metadata.execution_group (execution_group_id, group_name)
+    INSERT metadata.execution_group (execution_group_id, execution_group_name)
     VALUES (N'local_mssql_cdc', N'Local MSSQL customer changes');
 
 INSERT metadata.source_to_bronze_config (
-    source_to_bronze_config_id, execution_group_id,
-    source_reader, source_ref, read_mode, bronze_target, bronze_writer
+    source_to_bronze_config_id, source_to_bronze_config_name, execution_group_id,
+    source_reader, source_ref, read_mode, bronze_target, bronze_writer, reader_options_json
 )
-SELECT v.config_id, N'local_mssql_cdc',
-       v.reader_name, v.source_ref, v.read_mode, v.target, N'delta_event_log@1'
+SELECT v.config_id, v.config_name, N'local_mssql_cdc',
+       v.reader_name, v.source_ref, v.read_mode, v.target, N'delta_event_log@1',
+       CASE WHEN v.read_mode = N'WATERMARK'
+           THEN N'{"watermark_column":"updated_at","initial_watermark_utc":"2000-01-01T00:00:00Z","lookback_seconds":0}'
+           ELSE N'{}' END
 FROM (VALUES
-    (N'local_mssql_customer_cdc', N'sql_server_cdc', N'dbo_customer',
+    (N'local_mssql_customer_cdc', N'Local MSSQL customer CDC', N'sql_server_cdc', N'dbo_customer',
      N'bronze_local_mssql_customer_cdc', N'CDC'),
-    (N'local_mssql_customer_watermark', N'local_mssql_cdc_jdbc', N'dbo.customer_soft_delete',
+    (N'local_mssql_customer_watermark', N'Local MSSQL customer watermark', N'local_mssql_cdc_jdbc',
+     N'dbo.customer_soft_delete',
      N'bronze_local_mssql_customer_watermark', N'WATERMARK')
-) v(config_id, reader_name, source_ref, target, read_mode)
+) v(config_id, config_name, reader_name, source_ref, target, read_mode)
 WHERE NOT EXISTS (
     SELECT 1 FROM metadata.source_to_bronze_config c WHERE c.source_to_bronze_config_id = v.config_id
 );
@@ -36,17 +40,6 @@ FROM (VALUES
 ) v(config_id, schema_ref, columns_json)
 WHERE NOT EXISTS (
     SELECT 1 FROM metadata.source_to_bronze_schema_policy p WHERE p.source_to_bronze_config_id = v.config_id
-);
-
-INSERT metadata.source_to_bronze_watermark_policy (
-    source_to_bronze_config_id, watermark_column, initial_watermark_utc
-)
-SELECT c.source_to_bronze_config_id, N'updated_at', '2000-01-01T00:00:00'
-FROM metadata.source_to_bronze_config c
-WHERE c.source_to_bronze_config_id = N'local_mssql_customer_watermark' AND c.read_mode = N'WATERMARK'
-AND NOT EXISTS (
-    SELECT 1 FROM metadata.source_to_bronze_watermark_policy p
-    WHERE p.source_to_bronze_config_id = c.source_to_bronze_config_id
 );
 
 COMMIT TRANSACTION;

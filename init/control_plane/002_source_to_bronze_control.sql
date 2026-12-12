@@ -1,101 +1,8 @@
-/* Current Source-to-Bronze control-plane schema. Run with an identity allowed to create objects. */
+/* Source-to-Bronze run, evidence, and checkpoint tables. Apply after 001_source_to_bronze_metadata.sql. */
 SET XACT_ABORT ON;
 GO
 
-IF SCHEMA_ID(N'metadata') IS NULL EXEC(N'CREATE SCHEMA metadata');
-GO
 IF SCHEMA_ID(N'control') IS NULL EXEC(N'CREATE SCHEMA control');
-GO
-
-IF OBJECT_ID(N'metadata.execution_group', N'U') IS NULL
-CREATE TABLE metadata.execution_group (
-    execution_group_id nvarchar(128) NOT NULL PRIMARY KEY,
-    group_name nvarchar(256) NOT NULL,
-    enabled bit NOT NULL CONSTRAINT DF_execution_group_enabled DEFAULT (1),
-    updated_at datetime2(6) NOT NULL CONSTRAINT DF_execution_group_updated DEFAULT SYSUTCDATETIME()
-);
-GO
-
-IF OBJECT_ID(N'metadata.source_to_bronze_config', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_config (
-    source_to_bronze_config_id nvarchar(128) NOT NULL PRIMARY KEY,
-    execution_group_id nvarchar(128) NULL,
-
-    source_reader nvarchar(128) NOT NULL,
-    source_ref nvarchar(512) NOT NULL,
-    read_mode nvarchar(32) NOT NULL,
-
-    bronze_target nvarchar(512) NOT NULL,
-    bronze_writer nvarchar(128) NOT NULL,
-
-    enabled bit NOT NULL CONSTRAINT DF_stb_enabled DEFAULT (1),
-    updated_at datetime2(6) NOT NULL CONSTRAINT DF_stb_updated DEFAULT SYSUTCDATETIME(),
-
-    CONSTRAINT FK_stb_execution_group FOREIGN KEY (execution_group_id)
-        REFERENCES metadata.execution_group(execution_group_id),
-    CONSTRAINT CK_stb_read_mode CHECK (read_mode IN (N'FULL', N'WATERMARK', N'CDC'))
-);
-GO
-
-IF OBJECT_ID(N'metadata.source_to_bronze_schema_policy', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_schema_policy (
-    source_to_bronze_config_id nvarchar(128) NOT NULL PRIMARY KEY,
-    schema_ref nvarchar(256) NOT NULL,
-    schema_mode nvarchar(32) NOT NULL,
-    schema_columns_json nvarchar(max) NOT NULL,
-    CONSTRAINT FK_bronze_policy_config FOREIGN KEY (source_to_bronze_config_id)
-        REFERENCES metadata.source_to_bronze_config(source_to_bronze_config_id),
-    CONSTRAINT CK_bronze_schema_mode CHECK (
-        schema_mode IN (N'STRICT', N'ADDITIVE_NULLABLE')
-    ),
-    CONSTRAINT CK_bronze_schema_json CHECK (ISJSON(schema_columns_json) = 1)
-);
-GO
-
-IF OBJECT_ID(N'metadata.source_to_bronze_watermark_policy', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_watermark_policy (
-    source_to_bronze_config_id nvarchar(128) NOT NULL PRIMARY KEY,
-    watermark_column nvarchar(256) NOT NULL,
-    initial_watermark_utc datetime2(6) NOT NULL,
-    lookback_seconds int NOT NULL CONSTRAINT DF_bronze_watermark_lookback DEFAULT (0),
-    CONSTRAINT FK_bronze_watermark_policy_config FOREIGN KEY (source_to_bronze_config_id)
-        REFERENCES metadata.source_to_bronze_config(source_to_bronze_config_id),
-    CONSTRAINT CK_bronze_watermark_lookback CHECK (lookback_seconds >= 0)
-);
-GO
-
-IF OBJECT_ID(N'metadata.source_to_bronze_dq_rule', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_dq_rule (
-    source_to_bronze_config_id nvarchar(128) NOT NULL,
-    rule_id nvarchar(128) NOT NULL,
-    rule_order int NOT NULL,
-    capability_ref nvarchar(128) NOT NULL,
-    column_names_json nvarchar(max) NOT NULL,
-    severity nvarchar(16) NOT NULL,
-    failure_action nvarchar(16) NOT NULL,
-    enabled bit NOT NULL CONSTRAINT DF_bronze_dq_enabled DEFAULT (1),
-    CONSTRAINT PK_bronze_dq_rule PRIMARY KEY (source_to_bronze_config_id, rule_id),
-    CONSTRAINT FK_bronze_dq_config FOREIGN KEY (source_to_bronze_config_id)
-        REFERENCES metadata.source_to_bronze_config(source_to_bronze_config_id),
-    CONSTRAINT CK_bronze_dq_json CHECK (ISJSON(column_names_json) = 1),
-    CONSTRAINT CK_bronze_dq_action CHECK (failure_action IN (N'FAIL', N'REPORT'))
-);
-GO
-
-IF OBJECT_ID(N'metadata.source_to_bronze_reconciliation_rule', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_reconciliation_rule (
-    source_to_bronze_config_id nvarchar(128) NOT NULL,
-    rule_id nvarchar(128) NOT NULL,
-    rule_order int NOT NULL,
-    capability_ref nvarchar(128) NOT NULL,
-    severity nvarchar(16) NOT NULL,
-    failure_action nvarchar(16) NOT NULL,
-    enabled bit NOT NULL CONSTRAINT DF_bronze_recon_enabled DEFAULT (1),
-    CONSTRAINT PK_bronze_recon_rule PRIMARY KEY (source_to_bronze_config_id, rule_id),
-    CONSTRAINT FK_bronze_recon_config FOREIGN KEY (source_to_bronze_config_id)
-        REFERENCES metadata.source_to_bronze_config(source_to_bronze_config_id),
-    CONSTRAINT CK_bronze_recon_action CHECK (failure_action IN (N'FAIL', N'REPORT'))
-);
 GO
 
 IF OBJECT_ID(N'control.pipeline_run', N'U') IS NULL
@@ -103,8 +10,9 @@ CREATE TABLE control.pipeline_run (
     pipeline_run_id nvarchar(128) NOT NULL PRIMARY KEY,
     execution_group_id nvarchar(128) NULL,
     status nvarchar(32) NOT NULL,
-    fabric_pipeline_run_id nvarchar(128) NULL,
-    fabric_operation_id nvarchar(128) NULL,
+    orchestrator nvarchar(32) NULL,
+    orchestrator_run_id nvarchar(128) NULL,
+    orchestrator_step_run_id nvarchar(128) NULL,
     result_json nvarchar(max) NULL,
     result_payload_hash char(64) NULL,
     created_at datetime2(6) NOT NULL CONSTRAINT DF_pipeline_created DEFAULT SYSUTCDATETIME(),
@@ -124,12 +32,17 @@ CREATE TABLE control.source_to_bronze_run (
     read_mode nvarchar(32) NOT NULL,
     execution_spec_json nvarchar(max) NOT NULL,
     status nvarchar(32) NOT NULL,
-    source_boundary_json nvarchar(max) NULL,
-    source_boundary_payload_hash char(64) NULL,
-    source_boundary_cursor_row_version bigint NULL,
+    requires_checkpoint bit NULL,
+    batch_ref nvarchar(72) NULL,
+    read_plan_json nvarchar(max) NULL,
+    read_plan_hash binary(32) NULL,
+    checkpoint_read_version bigint NULL,
+    captured_batch_hash binary(32) NULL,
+    next_cursor_schema_ref nvarchar(128) NULL,
+    next_cursor_payload nvarchar(max) NULL,
+    checkpoint_committed bit NOT NULL CONSTRAINT DF_bronze_checkpoint_committed DEFAULT (0),
     result_json nvarchar(max) NULL,
     result_payload_hash char(64) NULL,
-    cursor_completed bit NOT NULL CONSTRAINT DF_bronze_cursor_completed DEFAULT (0),
     created_at datetime2(6) NOT NULL CONSTRAINT DF_bronze_created DEFAULT SYSUTCDATETIME(),
     claimed_at datetime2(6) NULL,
     completed_at datetime2(6) NULL,
@@ -139,7 +52,12 @@ CREATE TABLE control.source_to_bronze_run (
     CONSTRAINT FK_bronze_source_config FOREIGN KEY (source_to_bronze_config_id)
         REFERENCES metadata.source_to_bronze_config(source_to_bronze_config_id),
     CONSTRAINT CK_bronze_execution_spec CHECK (ISJSON(execution_spec_json) = 1),
-    CONSTRAINT CK_bronze_read_mode CHECK (read_mode IN (N'FULL', N'WATERMARK', N'CDC'))
+    CONSTRAINT CK_bronze_read_plan CHECK (read_plan_json IS NULL OR ISJSON(read_plan_json, OBJECT) = 1),
+    CONSTRAINT CK_bronze_next_cursor CHECK (
+        (next_cursor_schema_ref IS NULL AND next_cursor_payload IS NULL)
+        OR (next_cursor_schema_ref IS NOT NULL AND next_cursor_payload IS NOT NULL
+            AND ISJSON(next_cursor_payload, OBJECT) = 1)
+    )
 );
 GO
 
@@ -149,7 +67,7 @@ CREATE TABLE control.source_to_bronze_manifest (
     source_to_bronze_config_id nvarchar(128) NOT NULL,
     bronze_target nvarchar(512) NOT NULL,
     completion_state nvarchar(32) NOT NULL,
-    source_boundary_ref nvarchar(512) NOT NULL,
+    batch_ref nvarchar(72) NOT NULL,
     delta_version bigint NULL,
     selected_rows bigint NULL,
     published_rows bigint NULL,
@@ -218,6 +136,7 @@ CREATE TABLE control.source_to_bronze_reconciliation_result (
     pipeline_run_id nvarchar(128) NOT NULL,
     source_to_bronze_config_id nvarchar(128) NOT NULL,
     status nvarchar(32) NOT NULL,
+    batch_ref nvarchar(72) NOT NULL,
     passed bit NOT NULL,
     evidence_ref nvarchar(1024) NULL,
     result_json nvarchar(max) NOT NULL,
@@ -245,28 +164,17 @@ CREATE TABLE control.source_to_bronze_reconciliation_rule_result (
 );
 GO
 
-IF OBJECT_ID(N'metadata.source_to_bronze_checkpoint', N'U') IS NULL
-CREATE TABLE metadata.source_to_bronze_checkpoint (
+IF OBJECT_ID(N'control.source_to_bronze_checkpoint', N'U') IS NULL
+CREATE TABLE control.source_to_bronze_checkpoint (
     source_to_bronze_config_id nvarchar(128) NOT NULL PRIMARY KEY,
-    cursor_schema_ref nvarchar(256) NULL,
-    cursor_payload nvarchar(max) NULL,
-    last_pipeline_run_id nvarchar(128) NULL,
+    cursor_schema_ref nvarchar(128) NOT NULL,
+    cursor_payload nvarchar(max) NOT NULL,
+    last_pipeline_run_id nvarchar(128) NOT NULL,
     row_version bigint NOT NULL,
     updated_at datetime2(6) NOT NULL,
-    lease_owner_pipeline_run_id nvarchar(128) NULL,
-    lease_expires_at datetime2(6) NULL,
     CONSTRAINT FK_checkpoint_last_execution FOREIGN KEY (last_pipeline_run_id, source_to_bronze_config_id)
         REFERENCES control.source_to_bronze_run(pipeline_run_id, source_to_bronze_config_id),
-    CONSTRAINT CK_checkpoint_progress CHECK (
-        (row_version = 0 AND cursor_schema_ref IS NULL AND cursor_payload IS NULL
-            AND last_pipeline_run_id IS NULL)
-        OR (row_version > 0 AND cursor_schema_ref IS NOT NULL AND cursor_payload IS NOT NULL
-            AND ISJSON(cursor_payload) = 1 AND last_pipeline_run_id IS NOT NULL)
-    ),
-    CONSTRAINT CK_checkpoint_lease CHECK (
-        (lease_owner_pipeline_run_id IS NULL AND lease_expires_at IS NULL)
-        OR (lease_owner_pipeline_run_id IS NOT NULL AND lease_expires_at IS NOT NULL)
-    )
+    CONSTRAINT CK_checkpoint_progress CHECK (row_version > 0 AND ISJSON(cursor_payload, OBJECT) = 1)
 );
 GO
 

@@ -1,7 +1,7 @@
 """Source-to-Bronze SQL control-plane managers."""
 
 from .base import BronzeControlPlaneManager
-from .core import BronzeRunAlreadyClaimedError, LeaseConflictError, SourceBoundaryConflictError
+from .core import BronzeRunAlreadyClaimedError, CheckpointVersionConflictError
 from .manager_builder import build_source_to_bronze_control_manager
 from .managers import (
     FabricLocalDevSqlBronzeControlPlaneManager,
@@ -15,7 +15,6 @@ __all__ = [
     "FabricLocalDevSqlBronzeControlPlaneManager",
     "FabricNotebookSqlBronzeControlPlaneManager",
     "LocalDevSqlBronzeControlPlaneManager",
-    "LeaseConflictError",
-    "SourceBoundaryConflictError",
+    "CheckpointVersionConflictError",
     "build_source_to_bronze_control_manager",
 ]

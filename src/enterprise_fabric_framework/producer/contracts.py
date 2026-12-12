@@ -6,13 +6,14 @@ from collections.abc import Sequence
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import AliasChoices, AwareDatetime, Field, field_validator, model_validator
+from pydantic import AliasChoices, AfterValidator, ConfigDict, Field, JsonValue, StringConstraints, model_validator
+from pydantic.dataclasses import dataclass
 
 from enterprise_fabric_framework.contracts import (
     CapabilityRef,
     EvidenceRef,
     JsonContract,
-    JsonScalar,
+    canonical_json,
 )
 from enterprise_fabric_framework.quality import (
     FrozenQualityRule,
@@ -23,34 +24,17 @@ from enterprise_fabric_framework.reconciliation import ReconciliationResult
 from enterprise_fabric_framework.schema import SchemaValidationResult
 from enterprise_fabric_framework.reconciliation import FrozenReconciliationRule
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
-from enterprise_fabric_framework.utils.temporal import utc_timestamp
 
 
-type CaptureMode = Literal["FULL", "WATERMARK", "CDC"]
+def _bounded_json_object(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if len(canonical_json(value).encode("utf-8")) > 16 * 1024:
+        raise ValueError("source JSON must be at most 16 KiB")
+    return value
 
 
-class BuiltinCaptureMethodRef(StrEnum):
-    FULL_SNAPSHOT = "full_snapshot"
-    TIMESTAMP_WATERMARK = "timestamp_watermark"
-    SQL_SERVER_CDC_LSN = "sql_server_cdc_lsn"
-
-
-LEGACY_CAPTURE_METHOD_REFS = {
-    "full@1": BuiltinCaptureMethodRef.FULL_SNAPSHOT,
-    "watermark@1": BuiltinCaptureMethodRef.TIMESTAMP_WATERMARK,
-    "sql_server_cdc@1": BuiltinCaptureMethodRef.SQL_SERVER_CDC_LSN,
-}
-
-DEFAULT_CAPTURE_METHOD_REFS = {
-    "FULL": BuiltinCaptureMethodRef.FULL_SNAPSHOT,
-    "WATERMARK": BuiltinCaptureMethodRef.TIMESTAMP_WATERMARK,
-    "CDC": BuiltinCaptureMethodRef.SQL_SERVER_CDC_LSN,
-}
-
-
-def canonical_capture_method_ref(reference: str) -> str:
-    """Resolve a legacy built-in name without changing persisted execution identity."""
-    return LEGACY_CAPTURE_METHOD_REFS.get(reference, reference)
+SourceOptions = Annotated[dict[str, JsonValue], AfterValidator(_bounded_json_object)]
+ReadMode = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+BatchRef = Annotated[str, Field(pattern=r"^batch://[0-9a-f]{64}$")]
 
 
 class BronzeRunStatus(StrEnum):
@@ -79,35 +63,38 @@ class CommitEvidenceStatus(StrEnum):
     UNAVAILABLE = "UNAVAILABLE"
 
 
-class SourceBoundary(JsonContract):
-    schema_version: Literal[1] = 1
-    source_version: int | None = Field(default=None, ge=0, strict=True)
-    source_boundary_ref: EvidenceRef
-    lower_bound: JsonScalar = None
-    upper_bound: JsonScalar = None
-
-    @model_validator(mode="after")
-    def validate_watermark_pair(self) -> Self:
-        if (self.lower_bound is None) is not (self.upper_bound is None):
-            raise ValueError("source lower_bound and upper_bound must be supplied together")
-        return self
+class SourceReadConfig(JsonContract):
+    source_ref: str = Field(min_length=1, max_length=512, pattern=r"\S")
+    read_mode: ReadMode
+    reader_options: SourceOptions = Field(default_factory=dict)
 
 
-class SourceCursor(JsonContract):
-    """Current bounded cursor state loaded by the manager while its lease is held."""
+class CursorPosition(JsonContract):
+    schema_ref: CapabilityRef
+    payload: SourceOptions
 
-    schema_version: Literal[1] = 1
-    cursor_schema_ref: str | None = None
-    cursor_payload: dict[str, JsonScalar] = Field(default_factory=dict)
-    row_version: int = Field(default=0, ge=0)
 
-    @model_validator(mode="after")
-    def validate_cursor_state(self) -> Self:
-        if self.row_version == 0 and (self.cursor_schema_ref is not None or self.cursor_payload):
-            raise ValueError("an uninitialized cursor must not contain persisted state")
-        if self.row_version > 0 and self.cursor_schema_ref is None:
-            raise ValueError("a persisted cursor requires cursor_schema_ref")
-        return self
+class Checkpoint(JsonContract):
+    position: CursorPosition
+    row_version: int = Field(gt=0, strict=True)
+
+
+class ReadPlan(JsonContract):
+    payload: SourceOptions
+
+
+class PinnedReadPlan(JsonContract):
+    batch_ref: BatchRef
+    plan: ReadPlan
+
+
+@dataclass(frozen=True, kw_only=True, config=ConfigDict(extra="forbid"))
+class BronzeFeatures:
+    """Modules selected for the lifetime of a prepared execution."""
+
+    schema_enabled: bool = True
+    data_quality: bool = True
+    reconciliation: bool = True
 
 
 class ProducerExecutionSpec(JsonContract):
@@ -128,98 +115,24 @@ class ProducerExecutionSpec(JsonContract):
         min_length=1, pattern=r"\S",
         validation_alias=AliasChoices("bronze_target", "bronze_relation_ref"),
     )
-    read_mode: CaptureMode = Field(validation_alias=AliasChoices("read_mode", "capture_mode"))
-    watermark_column: str | None = None
-    watermark_initial_value: AwareDatetime | None = None
-    watermark_lookback_seconds: int = Field(default=0, ge=0, strict=True)
-    boundary: SourceBoundary | None = None
-    schema_policy: FrozenSchemaPolicy
+    read_mode: ReadMode
+    reader_options: SourceOptions = Field(default_factory=dict)
+    features: BronzeFeatures = Field(default_factory=BronzeFeatures)
+    schema_policy: FrozenSchemaPolicy | None = None
     quality_rules: tuple[FrozenQualityRule, ...] = ()
     reconciliation_rules: tuple[FrozenReconciliationRule, ...] = ()
 
-    @model_validator(mode="before")
-    @classmethod
-    def read_legacy_configuration(cls, value: object) -> object:
-        if not isinstance(value, dict) or (
-            "capture_method_ref" not in value and "bronze_representation" not in value
-            and "lease_resource_keys" not in value
-        ):
-            return value
-        data = dict(value)
-        data.pop("bronze_representation", None)
-        mode = data.get("read_mode", data.get("capture_mode"))
-        legacy_keys = data.pop("lease_resource_keys", ())
-        if not isinstance(legacy_keys, (tuple, list)) or (
-            legacy_keys and (
-                mode not in ("WATERMARK", "CDC") or len(legacy_keys) != 1
-                or not isinstance(legacy_keys[0], str) or not legacy_keys[0].startswith("cursor:")
-                or not legacy_keys[0].removeprefix("cursor:").strip()
-            )
-        ):
-            raise ValueError("only the configuration checkpoint lease is supported")
-        if "capture_method_ref" not in data:
-            return data
-        reference = data.pop("capture_method_ref")
-        if (
-            not isinstance(reference, str)
-            or not isinstance(mode, str)
-            or canonical_capture_method_ref(reference) != DEFAULT_CAPTURE_METHOD_REFS.get(mode)
-        ):
-            raise ValueError("legacy capture method differs from the default for read_mode")
-        return data
-
-    @field_validator("watermark_initial_value", mode="before")
-    @classmethod
-    def validate_initial_timestamp(cls, value: object) -> object:
-        return None if value is None else utc_timestamp(value)
+    @property
+    def source_config(self) -> SourceReadConfig:
+        return SourceReadConfig(
+            source_ref=self.source_ref, read_mode=self.read_mode, reader_options=self.reader_options,
+        )
 
     @model_validator(mode="after")
     def validate_execution_spec(self) -> Self:
-        if any(
-            rule.failure_action is QualityFailureAction.QUARANTINE for rule in self.quality_rules
-        ):
+        if any(rule.failure_action is QualityFailureAction.QUARANTINE for rule in self.quality_rules):
             raise ValueError("Bronze quality rules do not support QUARANTINE")
-        if self.read_mode == "WATERMARK":
-            if not (self.watermark_column or "").strip():
-                raise ValueError("watermark_column is required for WATERMARK capture")
-            if self.boundary is None and self.watermark_initial_value is None:
-                raise ValueError(
-                    "WATERMARK requires watermark_initial_value or an explicit boundary"
-                )
-            if self.boundary is not None and self.boundary.lower_bound is None:
-                raise ValueError("WATERMARK capture requires lower and upper boundaries")
-            if (
-                self.boundary is not None
-                and isinstance(self.boundary.lower_bound, str)
-                and isinstance(self.boundary.upper_bound, str)
-            ):
-                lower = utc_timestamp(self.boundary.lower_bound)
-                upper = utc_timestamp(self.boundary.upper_bound)
-                if lower > upper:
-                    raise ValueError("WATERMARK lower bound exceeds the upper bound")
-                object.__setattr__(self, "boundary", self.boundary.model_copy(update={
-                    "lower_bound": lower.isoformat(), "upper_bound": upper.isoformat(),
-                }))
-        elif (
-            self.watermark_column is not None
-            or self.watermark_initial_value is not None
-            or self.watermark_lookback_seconds != 0
-        ):
-            raise ValueError("watermark parameters are only valid for WATERMARK capture")
-
-        if self.read_mode == "FULL" and self.boundary is not None:
-            if self.boundary.lower_bound is not None:
-                raise ValueError("FULL capture must not contain watermark boundaries")
-        if self.read_mode == "CDC" and self.boundary is not None and (
-            self.boundary.lower_bound is None or self.boundary.source_version is None
-        ):
-            raise ValueError("CDC capture requires pinned bounds and a capture instance identity")
-
         return self
-
-    @property
-    def uses_cursor(self) -> bool:
-        return self.read_mode in ("WATERMARK", "CDC")
 
 
 class PreparedBronzeExecution(JsonContract):
@@ -231,6 +144,18 @@ class PreparedBronzeExecution(JsonContract):
     execution_spec: ProducerExecutionSpec
 
 
+OrchestratorRunId = Annotated[str, Field(strict=True, max_length=128, pattern=r"\S")]
+
+
+class OrchestrationContext(JsonContract):
+    """External run identifiers supplied by an orchestration entry point."""
+
+    schema_version: Literal[1] = 1
+    orchestrator: str = Field(strict=True, max_length=32, pattern=r"\S")
+    run_id: OrchestratorRunId | None = None
+    step_run_id: OrchestratorRunId | None = None
+
+
 class PreparedExecutionGroup(JsonContract):
     """Complete bounded context returned by manager-owned execution preparation."""
 
@@ -240,6 +165,7 @@ class PreparedExecutionGroup(JsonContract):
     executions: tuple[PreparedBronzeExecution, ...] = Field(min_length=1)
     fabric_pipeline_run_id: str | None = Field(default=None, min_length=1, max_length=128)
     fabric_operation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    orchestration_context: OrchestrationContext | None = None
 
     @model_validator(mode="after")
     def validate_lineage(self) -> Self:
@@ -260,8 +186,8 @@ class SourceReadEvidence(JsonContract):
     source_ref: str = Field(
         min_length=1, validation_alias=AliasChoices("source_ref", "source_object_ref"),
     )
-    capture_mode: CaptureMode
-    boundary: SourceBoundary
+    read_mode: ReadMode
+    batch_ref: BatchRef
     selected_rows: int | None = Field(default=None, ge=0)
     evidence_ref: EvidenceRef | None = None
 
@@ -274,7 +200,7 @@ class BronzeManifestResult(JsonContract):
         min_length=1, validation_alias=AliasChoices("bronze_target", "bronze_relation_ref"),
     )
     completion_state: ManifestCompletionState
-    source_boundary_ref: str = Field(min_length=1)
+    batch_ref: BatchRef
     delta_version: int | None = Field(default=None, ge=0)
     selected_rows: int | None = Field(default=None, ge=0)
     published_rows: int | None = Field(default=None, ge=0)
@@ -350,17 +276,21 @@ def execution_group_status(results: Sequence[ProducerRunResult]) -> ExecutionGro
 __all__ = [
     "BronzeManifestResult",
     "BronzeRunError",
-    "CaptureMode",
+    "BatchRef",
+    "Checkpoint",
+    "CursorPosition",
     "BronzeRunStatus",
     "CommitEvidenceStatus",
     "ExecutionGroupResult",
     "ExecutionGroupStatus",
     "ManifestCompletionState",
+    "OrchestrationContext",
     "ProducerExecutionSpec",
     "ProducerRunResult",
     "PreparedBronzeExecution",
     "PreparedExecutionGroup",
-    "SourceBoundary",
-    "SourceCursor",
+    "PinnedReadPlan",
+    "ReadPlan",
+    "SourceReadConfig",
     "SourceReadEvidence",
 ]

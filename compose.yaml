@@ -58,6 +58,7 @@ services:
   local-mssql-seed:
     image: *sql-image
     platform: linux/amd64
+    profiles: [local-mssql]
     environment:
       SQLCMDPASSWORD: *sql-password
     entrypoint: ["/bin/sh", "-ec"]
@@ -73,14 +74,28 @@ services:
       sql-init:
         condition: service_completed_successfully
 
+  local-postgres-seed:
+    image: *sql-image
+    platform: linux/amd64
+    profiles: [postgres-cdc]
+    environment:
+      SQLCMDPASSWORD: *sql-password
+    entrypoint: ["/opt/mssql-tools18/bin/sqlcmd"]
+    command: ["-S", "sql", "-U", "sa", "-C", "-b", "-d", "fabric_control", "-i", "/seeds/source_to_bronze.sql"]
+    volumes:
+      - ./init/seeds/local_postgresql/control_plane:/seeds:ro
+    depends_on:
+      sql-init:
+        condition: service_completed_successfully
+
   postgres-cdc:
     image: postgres:18.7-alpine3.24
     profiles: [postgres-cdc]
     command: ["postgres", "-c", "wal_level=logical"]
     environment:
       POSTGRES_DB: source_fixture
-      POSTGRES_USER: source_test
-      POSTGRES_PASSWORD: source_test_local_only
+      POSTGRES_USER: &postgres-user source_test
+      POSTGRES_PASSWORD: &postgres-password source_test_local_only
     ports:
       - "127.0.0.1:${FABRIC_POSTGRES_CDC_PORT:-5432}:5432"
     volumes:
@@ -106,7 +121,7 @@ services:
       CONTROL_PLANE_MODE: DEV_LOCAL_SQL
       CONTROL_PLANE_CONNECTION_STRING: 'Server=sql,1433;Database=fabric_control;UID=sa;PWD={LocalOnly#Fabric46};Encrypt=yes;TrustServerCertificate=yes'
       SQL_STATEMENTS_DIRECTORY: /workspace/src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common
-      EXECUTION_GROUP_ID: local_mssql
+      EXECUTION_GROUP_ID: ${FABRIC_DEV_EXECUTION_GROUP:-local_mssql}
       LOCAL_MSSQL_JDBC_URL: 'jdbc:sqlserver://sql:1433;databaseName=fabric_control;encrypt=true;trustServerCertificate=true'
       LOCAL_MSSQL_JDBC_USERNAME: sa
       LOCAL_MSSQL_JDBC_PASSWORD: *sql-password
@@ -114,8 +129,11 @@ services:
       SQL_SERVER_CDC_JDBC_URL: *mssql-cdc-url
       SQL_SERVER_CDC_JDBC_USERNAME: sa
       SQL_SERVER_CDC_JDBC_PASSWORD: *sql-password
+      LOCAL_POSTGRES_JDBC_URL: jdbc:postgresql://postgres-cdc:5432/source_fixture
+      LOCAL_POSTGRES_JDBC_USERNAME: *postgres-user
+      LOCAL_POSTGRES_JDBC_PASSWORD: *postgres-password
     depends_on:
-      local-mssql-seed:
+      sql-init:
         condition: service_completed_successfully
 
 volumes:

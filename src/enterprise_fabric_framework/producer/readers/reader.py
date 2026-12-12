@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from inspect import signature
 from typing import Any, ClassVar, Protocol
 
-from enterprise_fabric_framework.producer.contracts import SourceBoundary
+from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
+from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 
 from .connection_health import ConnectionHealth, ConnectionHealthStatus
 
@@ -49,6 +51,24 @@ class SourceReadResult:
     evidence: SourceReadEvidence
 
 
+@dataclass(frozen=True, slots=True)
+class ReadCapabilities:
+    requires_checkpoint: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedBatch:
+    dataframe: DataFrame
+    next_position: CursorPosition | None = None
+    source_row_count: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_row_count is not None and (
+            type(self.source_row_count) is not int or self.source_row_count < 0
+        ):
+            raise ValueError("source_row_count must be a nonnegative integer")
+
+
 class SourceReader:
     """Dispatch calls to the read methods explicitly advertised by a source."""
 
@@ -88,9 +108,21 @@ class SourceReader:
     def close(self) -> None:
         """Release any resources owned by this reader."""
 
-    def prepare_boundary(self, source_object: str, boundary: SourceBoundary) -> SourceBoundary:
-        """Validate or enrich a selection using source-specific metadata."""
-        return boundary
+    def validate_config(
+        self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
+    ) -> ReadCapabilities:
+        """Validate configuration without accessing the source."""
+        raise NotImplementedError(f"{type(self).__name__} does not support managed batch reads")
+
+    def plan_read(
+        self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,
+    ) -> ReadPlan:
+        """Use the committed position to plan a bounded read."""
+        raise NotImplementedError
+
+    def read_batch(self, config: SourceReadConfig, *, plan: ReadPlan) -> CapturedBatch:
+        """Read the pinned plan and return the position reached by the batch."""
+        raise NotImplementedError
 
 
 def validate_watermark_parameters(

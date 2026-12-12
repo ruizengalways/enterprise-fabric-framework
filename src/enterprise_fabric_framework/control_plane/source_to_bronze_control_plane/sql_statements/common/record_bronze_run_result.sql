@@ -37,11 +37,13 @@ IF @status IN (N'SUCCEEDED', N'SUCCEEDED_WITH_WARNINGS') AND NOT EXISTS (
     JOIN control.source_to_bronze_reconciliation_result q
         ON q.pipeline_run_id = r.pipeline_run_id
         AND q.source_to_bronze_config_id = r.source_to_bronze_config_id
+        AND q.batch_ref = m.batch_ref
     WHERE r.pipeline_run_id = @pipeline_run_id
         AND r.source_to_bronze_config_id = @config_id
         AND m.completion_state = N'COMPLETE'
         AND q.passed = 1
-        AND (r.read_mode = N'FULL' OR (r.read_mode IN (N'WATERMARK', N'CDC') AND r.cursor_completed = 1))
+        AND r.status = N'RUNNING' AND r.batch_ref = m.batch_ref
+      AND (r.requires_checkpoint = 0 OR r.checkpoint_committed = 1)
 ) THROW 51039, 'Successful table execution requires publication, reconciliation, and valid capture-mode completion.', 1;
 
 UPDATE control.source_to_bronze_run

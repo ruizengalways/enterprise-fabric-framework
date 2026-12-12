@@ -15,7 +15,7 @@ Silver runs or stores Silver progress. See [Silver lifecycle](BRONZE_TO_SILVER_L
 
 ## Silver preparation and deferred table contracts
 
-Apply [003_silver_preparation.sql](../../init/control_plane/003_silver_preparation.sql) after the [Bronze schema](SOURCE_TO_BRONZE_CONTROL_PLANE.md#clean-database-setup). The [Silver preparation example](../../examples/prepare_bronze_to_silver_execution_group.py) uses these three tables. The remaining detailed logical designs preserve the intended wider
+Apply [004_silver_preparation.sql](../../init/control_plane/004_silver_preparation.sql) after the [Bronze schema](SOURCE_TO_BRONZE_CONTROL_PLANE.md#clean-database-setup). The [Silver preparation example](../../examples/prepare_bronze_to_silver_execution_group.py) uses these three tables. The remaining detailed logical designs preserve the intended wider
 architecture and examples; they are **deferred and not installed by scripts 001/002/003**. Examples of capability names here do not mean a
 current resolver supports them. Do not create tables from sections marked deferred. Silver execution, advanced capture and governed operations remain outside this release.
 The current Python consumer models are scaffolding, not an implementation of this entire catalog.
@@ -70,13 +70,17 @@ specify joins, input data boundaries, or business transformations.
 
 ```python
 prepare_execution(
-    execution_group_id,
+    execution_group_id=None,
+    *,
+    bronze_to_silver_config_ids=None,
     upstream_bronze_run_id=None,
     ignore_dependencies=False,
     verbose=True,
 ) -> PreparedSilverExecutionGroup
 ```
 
+- Select a group, explicit enabled consumer IDs, or IDs within an enabled group. The complete
+  requested selection must exist. Only selected consumers and their dependencies participate.
 - Each preparation gets one fresh Silver `pipeline_run_id`, shared by its selected configurations.
 - Dependencies require an explicit completed Bronze Run; a missing ID or nonexistent/unfinished
   Run raises before allocation. The manager never selects a latest Run implicitly.

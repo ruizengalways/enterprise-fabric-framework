@@ -50,32 +50,34 @@ Detailed ownership and the target package tree are canonical in
 On an x86-64 development machine with Docker, Compose v2 and Make, run from the repository root:
 
 ```bash
-make dev
+make dev-local-mssql     # Also the default for make dev
+make dev-local-postgres  # Choose this for PostgreSQL development
 ```
 
-This builds the development image when needed, waits for SQL Server, applies the control-plane
-DDL, and seeds the `local_mssql` group with FULL and WATERMARK configurations. Python 3.13,
-Java 17, PySpark, and the JDBC and Delta JARs come from the image. The first build downloads
-dependencies.
+Choose the target for the source you want to develop against. Both targets initialize the SQL
+Server control database, prepare JDBC and CDC fixtures for the selected source, and start the
+Spark development container with the matching execution group. Run the change simulation or
+ingestion commands separately when you want to exercise reads and writes. Existing data volumes
+are reused. Python 3.13, Java 17, PySpark, and the JDBC and Delta JARs come from the development image.
 
 For local Compose overrides, copy [`.env.docker.example`](.env.docker.example) to `.env` in the
 repository root. Both `make` and direct Compose commands use this file when run from the root.
 For a Fabric deployment, see [Fabric dotenv settings](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#fabric-dotenv-settings).
 
-In VS Code, choose **Dev Containers: Reopen in Container**. To run PostgreSQL to Bronze, register
-the PostgreSQL configurations and supply the [launcher settings](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#launcher-settings),
-then use **Ingest registered PostgreSQL tables to Bronze** or run
-`python -m examples.ingest_postgresql_to_bronze`. From a terminal, `docker compose exec dev bash`
-opens a shell in the running development container.
+After starting a target, open a shell with `docker compose exec dev bash` or connect VS Code
+with **Dev Containers: Attach to Running Container** and open `/workspace`. After
+`make dev-local-postgres`, use **Ingest registered PostgreSQL tables to Bronze** in VS Code or run
+`python -m examples.ingest_postgresql_to_bronze` in the container to exercise both JDBC configurations.
 
 | Command | Effect |
 |---|---|
-| `make dev` | Start development and reuse existing SQL and Spark state. |
+| `make dev` or `make dev-local-mssql` | Start SQL Server and Spark with the `local_mssql` execution group. |
+| `make dev-local-postgres` | Start PostgreSQL, SQL Server and Spark with the `local_postgresql` execution group. |
 | `make control-db` | Start only SQL Server and initialize the control database. |
 | `make purge-control-db` | Drop the local `fabric_control` database and keep the SQL Server instance running. |
 | `make stop` | Stop and remove project containers while retaining data and images. |
 | `make clean` | Stop development and remove project-built images while retaining data. |
-| `make reset` | Delete the project's named volumes, then start and seed development. |
+| `make reset` | Delete the project's named volumes, then start the default MSSQL environment. |
 | `make purge` | Delete the project's named volumes and project-built images, leaving development stopped. |
 
 The default named volumes hold SQL metadata, cursors, run history, the Spark catalog, Bronze Delta
@@ -83,8 +85,7 @@ tables and the optional local PostgreSQL data. `reset` and `purge` permanently d
 volumes. Host directories set up as bind mounts retain their files. Docker manages shared base
 images and its build cache separately.
 
-For an existing host Spark environment, see the [Conda manifest](dev_conda_environment.yml),
-[SQL Server Makefile](scripts/dev/Makefile), and
+For an existing host Spark environment, see the [SQL Server Makefile](scripts/dev/Makefile) and
 [launcher settings](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#launcher-settings).
 
 ### Local control database
@@ -111,10 +112,7 @@ changes. Public sources with live data need no content seed.
 | Dataset | Control plane | Content |
 |---|---|---|
 | `local_mssql` | [FULL and WATERMARK configurations](init/seeds/local_mssql/control_plane/source_to_bronze.sql) and [managed customer CDC and watermark configurations](init/seeds/local_mssql/control_plane/cdc.sql) | [Sample records](init/seeds/local_mssql/content/records.sql) and [customer CDC fixtures](init/seeds/local_mssql/content/cdc) |
-| `local_postgresql` | — | [Customer fixtures and change simulation](init/seeds/local_postgresql/content) |
-
-`make dev` loads the MSSQL configurations and sample records into `fabric_control`. Existing
-development volumes can be reused.
+| `local_postgresql` | [FULL and WATERMARK configurations](init/seeds/local_postgresql/control_plane/source_to_bronze.sql) | [Customer fixtures and change simulation](init/seeds/local_postgresql/content) |
 
 ### Local MSSQL CDC
 
@@ -125,7 +123,8 @@ make mssql-cdc-step
 make mssql-cdc-read
 ```
 
-`make mssql-cdc` initializes the `local_mssql_cdc` source database on the local SQL Server.
+`make dev-local-mssql` initializes the `local_mssql_cdc` source database. Use `make mssql-cdc`
+to initialize that source by itself.
 `make mssql-cdc-changes` applies a transaction every three seconds until interrupted. Each
 transaction flips customer 1's status, inserts a customer and removes the oldest other active
 customer. The same keys and UTC timestamps are used across both fixtures.
@@ -135,8 +134,8 @@ customer. The same keys and UTC timestamps are used across both fixtures.
 | Native CDC | `dbo.customer` physically deletes the row. The reader exposes its change images in the selected LSN interval. |
 | JDBC watermark | `dbo.customer_soft_delete` retains the deleted row and updates `updated_at`. The reader exposes matching rows and their `is_deleted` flags. |
 
-Managed MSSQL CDC ingestion shares the development Delta Sharing launcher. Native CDC capture is
-asynchronous. The inspection command displays retained CDC images and inferred watermark change
+Run `make mssql-cdc-ingest` to ingest the local CDC and watermark fixtures through the
+managed launcher. Native CDC capture is asynchronous. The inspection command displays retained CDC images and inferred watermark change
 types in Spark. Its default
 JDBC interval runs from 2000-01-01 UTC to the start of the read. To try a narrower interval, run
 `docker compose exec dev python scripts/dev/mssql_cdc/read.py --since 2026-01-01T00:00:00Z`,
@@ -144,10 +143,10 @@ substituting the UTC timestamp from which to read.
 
 ### Local PostgreSQL CDC
 
-Start a PostgreSQL source and open its SQL prompt from the repository root.
+Start the PostgreSQL development environment and open its source SQL prompt from the repository root.
 
 ```bash
-make postgres-cdc
+make dev-local-postgres
 docker compose exec postgres-cdc psql -U source_test -d source_fixture
 ```
 
@@ -163,8 +162,8 @@ to stop. Every three seconds, the [mutation SQL](init/seeds/local_postgresql/con
 1's status, inserts a new customer and removes the oldest other active customer in each table.
 `public.customer` physically deletes that row. `public.customer_soft_delete` keeps it, sets
 `is_deleted = true`, and updates `updated_at` so the marker is visible to a JDBC watermark read.
-Use `updated_at` as the watermark for both tables. `make postgres-cdc` also adds the soft-delete
-table to existing fixture databases.
+Use `updated_at` as the watermark for both tables. `make postgres-cdc` starts the PostgreSQL
+fixture by itself and applies the fixture scripts to existing databases as well.
 
 Run `make postgres-cdc-read` to show the latest changes within a fixed WAL boundary through
 the Spark reader. You can also inspect the raw decoded events directly in `psql`.
@@ -175,7 +174,7 @@ FROM pg_logical_slot_peek_changes('customer_cdc', pg_current_wal_flush_lsn(), NU
 ```
 
 Both development reads preserve the slot position for replay. The slot retains WAL, so use this
-fixture for short local runs. See the [reader contract](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#capture-policies-and-readers).
+fixture for short local runs. See the [reader contract](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers).
 
 ### Compose data storage
 

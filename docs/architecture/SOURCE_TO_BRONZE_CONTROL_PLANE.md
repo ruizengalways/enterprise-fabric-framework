@@ -6,14 +6,17 @@ SQL overrides. [Bronze-to-Silver control plane](BRONZE_TO_SILVER_CONTROL_PLANE.m
 
 ## Clean database setup
 
-1. Apply [001_source_to_bronze.sql](../../init/control_plane/001_source_to_bronze.sql).
-2. Apply [002_bronze_schema_evidence.sql](../../init/control_plane/002_bronze_schema_evidence.sql).
-3. Register configurations, their Bronze policies and optional rules in the deployment's metadata.
-4. Run the [PostgreSQL Bronze entry point](../../examples/ingest_postgresql_to_bronze.py) and verify the
+1. Apply [001_source_to_bronze_metadata.sql](../../init/control_plane/001_source_to_bronze_metadata.sql).
+2. Apply [002_source_to_bronze_control.sql](../../init/control_plane/002_source_to_bronze_control.sql).
+3. Apply [003_bronze_schema_evidence.sql](../../init/control_plane/003_bronze_schema_evidence.sql).
+4. Register configurations, their Bronze policies and optional rules in the deployment's metadata.
+5. Run the [PostgreSQL Bronze entry point](../../examples/ingest_postgresql_to_bronze.py) and verify the
    [Fabric UAT checklist](../operations/FABRIC_UAT.md).
 
-Run the setup scripts against a fresh control database. Make schema changes directly in the
-initialization DDL. Deployments own database provisioning, permissions, metadata seeds and scheduling.
+Run the setup scripts against a fresh control database. The reader-owned checkpoint schema uses
+new initialization DDL and a matching SQL profile. Re-register source configurations with their
+reader options before connecting a launcher to the new database. Deployments own provisioning,
+permissions, metadata seeds and scheduling.
 
 ## SQL backends
 
@@ -65,15 +68,25 @@ when they belong to different groups.
 The clean-install schema still provides its group table for teams that use it. Teams with different
 or absent group tables supply a complete company SQL profile.
 
+For the new SQL profile, both core selection queries project source, capture and target fields.
+The manager calls `load_schema_policies`, `load_quality_rules` and `load_reconciliation_rules`
+only for enabled modules, passing the selected configuration IDs to each query. These reads share
+one short serializable SQL transaction. The resulting policies and switches are saved with the run. Company profiles
+must supply these projections and the version-checked claim/advance operations. Drain existing
+writers before switching a deployment to the single-writer profile.
+
 ## Prepared execution contract
 
-`prepare_execution(configurations=..., execution_group_id=None, fabric_pipeline_run_id=None,
-fabric_operation_id=None, verbose=True, source_reader_names=None)` validates a mapping of
+`prepare_execution(configurations=..., execution_group_id=None, orchestration_context=None,
+verbose=True, source_reader_names=None)` validates a mapping of
 configuration IDs to typed `ProducerExecutionSpec` values. It checks reader names when supplied,
 then uses the supplied selection and specs to allocate a fresh parent Run and its table rows in
 one transaction. Each table row retains its prepared `execution_spec_json` for audit. The parent
-records the optional external Fabric IDs. The public result contains one shared `pipeline_run_id`
-and a tuple of `PreparedBronzeExecution` values.
+records optional external lineage from `OrchestrationContext(orchestrator=..., run_id=...,
+step_run_id=...)` in the [pipeline run columns](#control-pipeline-run). The public result
+contains the context, one shared `pipeline_run_id` and a tuple of `PreparedBronzeExecution` values.
+Existing callers can supply either or both of `fabric_pipeline_run_id` and `fabric_operation_id`
+as an alternative to the context. The manager maps them to the corresponding fields for `fabric`.
 
 `load_configurations()` determines selection eligibility and reads the parameters for the Run.
 Changes to enabled flags, group membership, or configured parameters after that load take effect
@@ -111,20 +124,23 @@ writes after successful execution and result collection. Ordered commands from
 `write_list(statement, data)` share one transaction. Driver writes have no framework retry.
 Company profiles alias columns to the semantic fields in the standard operation projections.
 
-## Cursor, delivery, and lease invariants
+## Cursor and delivery invariants
 
-- A pipeline outcome uses `pipeline_run_id`. A table claim and outcome use
+- A pipeline outcome uses `pipeline_run_id`. A table execution and its evidence use
   `(pipeline_run_id, source_to_bronze_config_id)`.
-- Each table Run can transition from `PREPARED` to `RUNNING` once. A retry allocates a fresh Run ID.
-- For WATERMARK and CDC, claim leases the configuration's checkpoint and returns its committed
-  cursor in the same SQL transaction. An active lease held by another Run defers that table.
-  FULL uses an empty cursor and does not touch checkpoint state.
-- The first saved source boundary records the cursor version used for capture. Cursor advance
-  checks the current lease owner and expiry, the captured version, and durable publication and
-  reconciliation evidence. It advances the cursor and clears the lease in one transaction.
-- Bounded diagnostics and outcomes flow through the manager's default result handler. Evidence
-  writes accept identical replay and reject conflicting payloads for the same identity.
-- Claims can defer on a lease conflict. After a completed append, later failures preserve known
+- A table transitions from `PREPARED` to `RUNNING` once. The transition freezes the reader's
+  `requires_checkpoint` capability. A retry allocates a fresh Run ID. The deployment serializes
+  writers through the parent entry point.
+- The first pinned plan identifies one batch and the observed checkpoint version. Identical plan
+  and captured batch writes can be replayed. Conflicting content is rejected.
+- Checkpoint lookup is read-only. An absent row means there is no committed position and the
+  expected version is zero. The first successful commit inserts version one.
+- Checkpoint commit looks up the stored candidate for the matching batch. Its manifest must be
+  complete, and reconciliation must pass or be explicitly skipped. The SQL transaction compares
+  the version, writes the position, and marks the execution's checkpoint committed.
+- SQL validates batch identity and commit eligibility. Reader-specific position semantics belong
+  to the selected reader. Snapshot runs skip checkpoint lookup and commit.
+- After a completed append, later failures preserve known
   publication evidence. A fresh Run or repeated physical append can add duplicate rows.
 
 ## Table catalog
@@ -138,7 +154,6 @@ DDL/model and this canonical section together.
 | [`metadata.execution_group`](#metadata-execution-group) | One logical selection group for fresh execution preparation. |
 | [`metadata.source_to_bronze_config`](#metadata-source-to-bronze-config) | One registered producer configuration. |
 | [`metadata.source_to_bronze_schema_policy`](#metadata-bronze-policy) | Schema policy for one producer configuration. |
-| [`metadata.source_to_bronze_watermark_policy`](#metadata-source-to-bronze-watermark-policy) | Timestamp watermark policy for one producer configuration. |
 | [`metadata.source_to_bronze_dq_rule`](#metadata-bronze-dq-rule) | One DQ rule per producer and stable rule ID. |
 | [`metadata.source_to_bronze_reconciliation_rule`](#metadata-bronze-reconciliation-rule) | One reconciliation rule per producer and stable rule ID. |
 | [`control.pipeline_run`](#control-pipeline-run) | One prepared execution-group invocation. |
@@ -149,7 +164,7 @@ DDL/model and this canonical section together.
 | [`control.source_to_bronze_quality_violation_ref`](#control-bronze-quality-violation-ref) | One bounded violation per table execution and violation ID. |
 | [`control.source_to_bronze_reconciliation_result`](#control-bronze-reconciliation-result) | One aggregate reconciliation result per table execution. |
 | [`control.source_to_bronze_reconciliation_rule_result`](#control-bronze-reconciliation-rule-result) | One reconciliation result per table execution and rule. |
-| [`metadata.source_to_bronze_checkpoint`](#control-source-cursor) | One incremental checkpoint and its current lease per configuration. |
+| [`control.source_to_bronze_checkpoint`](#control-source-cursor) | One versioned incremental checkpoint per configuration. |
 | [`control.source_to_bronze_audit_event`](#control-audit-event) | One append-only bounded stage-evidence event. |
 | [`control.source_to_bronze_schema_result`](#control-bronze-schema-result) | One schema-validation result per table execution. |
 
@@ -160,7 +175,6 @@ erDiagram
     EXECUTION_GROUP ||--o{ SOURCE_CONFIG : groups
     EXECUTION_GROUP ||--o{ PIPELINE_RUN : prepares
     SOURCE_CONFIG ||--o| BRONZE_SCHEMA_POLICY : configures
-    SOURCE_CONFIG ||--o| BRONZE_WATERMARK_POLICY : configures
     SOURCE_CONFIG ||--o{ BRONZE_DQ_RULE : checks
     SOURCE_CONFIG ||--o{ BRONZE_RECON_RULE : reconciles
     SOURCE_CONFIG ||--o{ BRONZE_RUN : prepares
@@ -198,7 +212,7 @@ One logical selection group for fresh execution preparation.
 | Column | SQL type | Required / default | Allowed values / example | Meaning |
 |---|---|---|---|---|
 | `execution_group_id` | `nvarchar(128)` | Required | `crm_daily` | Stable key used for group selection and configuration membership. |
-| `group_name` | `nvarchar(256)` | Required | `CRM daily ingestion` | Human-readable label for operators. Group selection uses `execution_group_id`. |
+| `execution_group_name` | `nvarchar(256)` | Required | `CRM daily ingestion` | Human-readable label for operators. Group selection uses `execution_group_id`. |
 | `enabled` | `bit` | Required; default `(1)` | `0` or `1`; default `1` | Allows group selection during configuration loading. |
 | `updated_at` | `datetime2(6)` | Required; default `SYSUTCDATETIME()` | UTC timestamp | Initialized at insert. Set explicitly when editing the row. |
 
@@ -217,10 +231,12 @@ One registered producer configuration.
 | Column | SQL type | Required / default | Allowed values / example | Meaning |
 |---|---|---|---|---|
 | `source_to_bronze_config_id` | `nvarchar(128)` | Required | `local_mssql_full` | Stable ID of one ingestion configuration. Its policy, rules, per-table runs and cursor use this ID. |
+| `source_to_bronze_config_name` | `nvarchar(256)` | Required | `Local MSSQL full` | Human-readable label for the configuration. |
 | `execution_group_id` | `nvarchar(128)` | Nullable | `crm_daily` or NULL | Optional named selection group. |
 | `source_reader` | `nvarchar(128)` | Required | `crm_jdbc`, `partner_share` | Key of a configured reader in the deployment mapping. Starts with a letter and can contain digits, underscores, dots and hyphens. |
 | `source_ref` | `nvarchar(512)` | Required | `share.crm.customer`, `dbo_customer` | Identifier passed to the selected reader. Use a table name for snapshots and watermarks or a capture instance name for SQL Server CDC. |
-| `read_mode` | `nvarchar(32)` | Required | `FULL`, `WATERMARK`, `CDC` | Mode passed to the reader. Selects the boundary policy for a full snapshot, half-open timestamp range or bounded change interval. |
+| `read_mode` | `nvarchar(32)` | Required | `FULL`, `WATERMARK`, `CDC` | Mode interpreted by the configured reader. |
+| `reader_options_json` | `nvarchar(max)` | Required; default `{}` | JSON object | Reader-specific non-secret options. |
 | `bronze_target` | `nvarchar(512)` | Required | `bronze.crm_customer_v1` | Destination Delta table name. |
 | `bronze_writer` | `nvarchar(128)` | Required | `delta_event_log@1`, `delta_snapshot@1` | Registered writer used to publish to `bronze_target`. Both built-in writers append to Delta. |
 | `enabled` | `bit` | Required; default `(1)` | `0` or `1`; default `1` | Allows this configuration to be selected during configuration loading. |
@@ -229,7 +245,7 @@ One registered producer configuration.
 ```sql
 PRIMARY KEY (source_to_bronze_config_id)
 FOREIGN KEY (execution_group_id) REFERENCES metadata.execution_group(execution_group_id)
-CHECK (read_mode IN (N'FULL', N'WATERMARK', N'CDC'))
+CHECK (ISJSON(reader_options_json, OBJECT) = 1)
 ```
 
 Producers execute bounded batch reads. Source and writer references are independent selections;
@@ -259,19 +275,6 @@ CHECK (ISJSON(schema_columns_json) = 1)
 ```
 
 Schema evolution semantics are defined in [Schema management](../components/schema-management.md).
-
-<a id="metadata-source-to-bronze-watermark-policy"></a>
-
-### metadata.source_to_bronze_watermark_policy
-
-One timestamp baseline and lookback policy per WATERMARK configuration.
-
-| Column | SQL type | Meaning |
-|---|---|---|
-| `source_to_bronze_config_id` | `nvarchar(128)` | Required primary key and FK to the Source-to-Bronze configuration. |
-| `watermark_column` | `nvarchar(256)` | Required source timestamp column. |
-| `initial_watermark_utc` | `datetime2(6)` | Required UTC baseline, projected as `watermark_initial_value` by the SQL adapter. |
-| `lookback_seconds` | `int` | Required non-negative overlap, projected as `watermark_lookback_seconds`. |
 
 <a id="metadata-bronze-dq-rule"></a>
 
@@ -336,8 +339,9 @@ One freshly prepared execution-group invocation.
 |---|---|---|---|---|
 | `pipeline_run_id` | `nvarchar(128)` | Required | `pipeline-001` | Fresh identity for one prepared execution group; retained across retries of that context. |
 | `execution_group_id` | `nvarchar(128)` | Nullable | `crm_daily` or NULL | Optional named selection group. |
-| `fabric_pipeline_run_id` | `nvarchar(128)` | Nullable | External Pipeline run ID | Fabric Pipeline lineage when available. |
-| `fabric_operation_id` | `nvarchar(128)` | Nullable | External activity ID | Fabric operation lineage when available. |
+| `orchestrator` | `nvarchar(32)` | Nullable | `fabric`, `databricks` | External orchestrator name when supplied. |
+| `orchestrator_run_id` | `nvarchar(128)` | Nullable | Fabric Pipeline run ID, Databricks Job run ID | External parent run ID when supplied. |
+| `orchestrator_step_run_id` | `nvarchar(128)` | Nullable | Fabric activity or notebook run ID, Databricks task run ID | External step run ID when supplied. |
 | `status` | `nvarchar(32)` | Required | `PREPARED`; then group outcome | Group outcomes: SUCCEEDED, SUCCEEDED_WITH_WARNINGS, DEFERRED, PARTIAL_FAILURE. The current group runner does not write a RUNNING transition. |
 | `result_json` | `nvarchar(max)` | Nullable | Canonical versioned JSON object | Full typed result. Normalized columns are projections of this document; bounded evidence only. |
 | `result_payload_hash` | `char(64)` | Nullable | 64 hexadecimal characters | SQL SHA-256 of the exact persisted result payload, used to detect conflicting replay. |
@@ -362,15 +366,20 @@ One registered configuration within one pipeline Run, including its claim time a
 | `source_ref` | `nvarchar(512)` | Required | `share.crm.customer` | Descriptive source reference from the prepared configuration. |
 | `source_reader` | `nvarchar(128)` | Required | `partner_share` | Configured reader name selected during preparation, retained for audit. |
 | `bronze_target` | `nvarchar(512)` | Required | `bronze.crm_customer_v1` | Descriptive append target from the prepared configuration. |
-| `read_mode` | `nvarchar(32)` | Required | `FULL`, `WATERMARK`, `CDC` | Controls whether this execution requires cursor leasing and advancement. |
+| `read_mode` | `nvarchar(32)` | Required | `FULL`, `WATERMARK`, `CDC` | Reader mode captured for audit. |
 | `execution_spec_json` | `nvarchar(max)` | Required; valid JSON | Actual ProducerExecutionSpec | Validated table parameters retained for audit. |
 | `status` | `nvarchar(32)` | Required | `PREPARED`, `RUNNING`; then Bronze outcome | Bronze outcomes: SUCCEEDED, SUCCEEDED_WITH_WARNINGS, DEFERRED, FAILED. |
-| `source_boundary_json` | `nvarchar(max)` | Nullable | SourceBoundary JSON, or NULL | First provider-supported boundary recorded for the run; replay is accepted only for the captured cursor row version. |
-| `source_boundary_payload_hash` | `char(64)` | Nullable | 64 hexadecimal characters, or NULL | Hash of the first source-boundary recording payload, including run identity. |
-| `source_boundary_cursor_row_version` | `bigint` | Nullable | Captured incremental cursor version, zero for FULL, or NULL when boundary version evidence is unavailable | Cursor row version loaded under lease when the boundary was first persisted. FULL uses zero. |
+| `requires_checkpoint` | `bit` | Nullable | `0` or `1` | Reader capability recorded when the run starts. |
+| `batch_ref` | `nvarchar(72)` | Nullable | `batch://` followed by a SHA-256 digest | Identity of the run's pinned batch. |
+| `read_plan_json` | `nvarchar(max)` | Nullable | JSON object | Canonical pinned reader plan. |
+| `read_plan_hash` | `binary(32)` | Nullable | SHA-256 | Replay identity of the plan write. |
+| `checkpoint_read_version` | `bigint` | Nullable | `0` or positive | Version used by the pinned plan. Zero for a snapshot or a missing checkpoint. |
+| `captured_batch_hash` | `binary(32)` | Nullable | SHA-256 | Replay identity of the captured batch evidence. |
+| `next_cursor_schema_ref` | `nvarchar(128)` | Nullable | `cursor.timestamp_watermark@1` | Format of the position proposed by an incremental reader. |
+| `next_cursor_payload` | `nvarchar(max)` | Nullable | JSON object | Candidate position associated with the captured batch. |
 | `result_json` | `nvarchar(max)` | Nullable | Canonical versioned JSON object | Full typed result. Normalized columns are projections of this document; bounded evidence only. |
 | `result_payload_hash` | `char(64)` | Nullable | 64 hexadecimal characters | SQL SHA-256 of the exact persisted result payload, used to detect conflicting replay. |
-| `cursor_completed` | `bit` | Required; default `(0)` | `0`, `1`; default `0` | Set after successful WATERMARK or CDC cursor advancement. |
+| `checkpoint_committed` | `bit` | Required; default `(0)` | `0` or `1` | Set after a successful checkpoint commit for this batch. |
 | `created_at` | `datetime2(6)` | Required; default `SYSUTCDATETIME()` | UTC timestamp; default `SYSUTCDATETIME()` | Time the run was prepared. |
 | `claimed_at` | `datetime2(6)` | Nullable | UTC timestamp | Time the execution transitioned to `RUNNING`; nullable for unclaimed or historical executions. |
 | `completed_at` | `datetime2(6)` | Nullable | UTC timestamp | Terminal evidence time; nullable before completion. `DEFERRED` run rows retain NULL. |
@@ -395,7 +404,7 @@ One publication manifest per pipeline Run and source configuration.
 | `source_to_bronze_config_id` | `nvarchar(128)` | Required | `producer-101` | Identifies this table execution within the pipeline Run. |
 | `bronze_target` | `nvarchar(512)` | Required | `bronze.crm_customer_v1` | Destination Delta table name. |
 | `completion_state` | `nvarchar(32)` | Required | `PENDING`, `COMPLETE`, `FAILED` | Current successful writers return COMPLETE; only complete publication can advance a cursor. |
-| `source_boundary_ref` | `nvarchar(512)` | Required | `delta-sharing://share.crm.customer#17` | Evidence identity for the exact frozen source version and/or extraction range. |
+| `batch_ref` | `nvarchar(72)` | Required | Pinned batch reference | Identifies the captured batch used for this manifest. |
 | `delta_version` | `bigint` | Nullable | Integer >= 0; e.g. `9` | Committed destination Delta table version, not the source version. |
 | `selected_rows` | `bigint` | Nullable | Integer >= 0, or NULL | Bounded source selection count; NULL means unavailable, not zero. |
 | `published_rows` | `bigint` | Nullable | Integer >= 0, or NULL | Count associated with the evidenced Delta publication. |
@@ -497,8 +506,9 @@ One aggregate reconciliation result per table execution.
 |---|---|---|---|---|
 | `pipeline_run_id` | `nvarchar(128)` | Required | `pipeline-001` | Shared identity of the explicit execution-group Run. |
 | `source_to_bronze_config_id` | `nvarchar(128)` | Required | `producer-101` | Identifies this table execution within the pipeline Run. |
-| `status` | `nvarchar(32)` | Required | `PASSED`, `WARNING`, `FAILED` | Aggregate reconciliation outcome; FAILED blocks cursor advancement. |
-| `passed` | `bit` | Required | `0` or `1` | Boolean comparison outcome; interpret alongside severity and aggregate status. |
+| `status` | `nvarchar(32)` | Required | `PASSED`, `WARNING`, `FAILED`, `SKIPPED` | Aggregate reconciliation outcome. `SKIPPED` records an explicit bypass with no rule results. |
+| `batch_ref` | `nvarchar(72)` | Required | Pinned batch reference | Identifies the published batch checked by reconciliation. |
+| `passed` | `bit` | Required | `0` or `1` | Whether reconciliation permits completion. `SKIPPED` is non-blocking. |
 | `evidence_ref` | `nvarchar(1024)` | Nullable | `evidence://delivery-001` | Optional bounded reference to diagnostics; never business rows or credentials. |
 | `result_json` | `nvarchar(max)` | Required | Canonical versioned JSON object | Full typed result. Normalized columns are projections of this document; bounded evidence only. |
 | `payload_hash` | `char(64)` | Required | 64 hexadecimal characters | SQL SHA-256 of the exact canonical payload. This is not the prefixed Python plan hash. |
@@ -539,27 +549,18 @@ FOREIGN KEY (pipeline_run_id, source_to_bronze_config_id)
 
 <a id="control-source-cursor"></a>
 
-### metadata.source_to_bronze_checkpoint
+### control.source_to_bronze_checkpoint
 
-One checkpoint and lease slot per incremental configuration. Claim creates the row on first use
-with version zero and NULL committed progress. A successful publish and reconciliation write the
-first cursor and set the version to one.
+One committed position per incremental configuration. The row exists after the first successful commit.
 
 | Column | SQL type | Meaning |
 |---|---|---|
-| `source_to_bronze_config_id` | `nvarchar(128)` | Required primary key. This configuration ID is also the lease scope. |
-| `cursor_schema_ref` | `nvarchar(256)` | Cursor schema. NULL until the first advance. |
-| `cursor_payload` | `nvarchar(max)` | Committed progress JSON. WATERMARK stores the timestamp and source version. SQL Server CDC stores the LSN and capture instance identity. NULL until the first advance. |
-| `last_pipeline_run_id` | `nvarchar(128)` | Last successful advancement. NULL until the first advance. With the configuration ID, it references the table execution. |
-| `row_version` | `bigint` | Required progress version, zero before the first advance. Only a successful cursor advance increments it. |
-| `updated_at` | `datetime2(6)` | UTC creation time or time of the latest cursor advance. |
-| `lease_owner_pipeline_run_id` | `nvarchar(128)` | Framework Run that owns this configuration's lease. NULL after release. |
-| `lease_expires_at` | `datetime2(6)` | Lease expiry according to database UTC time. NULL after release. |
-
-The SQL profile claims and renews for ten minutes. The default group runner renews every 120
-seconds and refreshes ownership immediately before publication and cursor advance. Cleanup can
-release only the calling Run's lease. A later Run can claim after expiry and reads the last committed
-position.
+| `source_to_bronze_config_id` | `nvarchar(128)` | Primary key. |
+| `cursor_schema_ref` | `nvarchar(128)` | Required position format chosen by the reader. |
+| `cursor_payload` | `nvarchar(max)` | Required reader-owned JSON object. |
+| `last_pipeline_run_id` | `nvarchar(128)` | Last committing run. With the configuration ID, references the table execution. |
+| `row_version` | `bigint` | Starts at one and increments on each successful commit. |
+| `updated_at` | `datetime2(6)` | UTC time of the latest commit. |
 
 <a id="control-audit-event"></a>
 
@@ -642,7 +643,7 @@ These are projections of illustrative rows; the dictionaries above list every re
 
 | Table | Identity | Related identity / selected values |
 |---|---|---|
-| metadata.execution_group | crm_daily | group_name = CRM daily ingestion |
+| metadata.execution_group | crm_daily | execution_group_name = CRM daily ingestion |
 | metadata.source_to_bronze_config | producer-101 | group = crm_daily; source_ref = share.crm.customer |
 | metadata.source_to_bronze_schema_policy | producer-101 | STRICT, schema.crm_customer@1 |
 | metadata.source_to_bronze_dq_rule | producer-101, customer-id-not-null | not_null@1; CRITICAL; FAIL |
@@ -650,7 +651,7 @@ These are projections of illustrative rows; the dictionaries above list every re
 | control.pipeline_run | pipeline-001 | group = crm_daily; PREPARED |
 | control.source_to_bronze_run | pipeline-001, producer-101 | RUNNING; source = share.crm.customer; target = bronze.crm_customer_v1; boundary captured at cursor row_version = 3 |
 | control.source_to_bronze_manifest | pipeline-001, producer-101 | COMPLETE; delta_version = 9 |
-| metadata.source_to_bronze_checkpoint | producer-101 | last_pipeline_run_id = pipeline-001, row_version = 4, lease released |
+| control.source_to_bronze_checkpoint | producer-101 | last_pipeline_run_id = pipeline-001, row_version = 4 |
 
 ## Deferred Bronze control metadata
 
@@ -810,7 +811,7 @@ Deferred additions to `control.source_to_bronze_reconciliation_result` or its ea
 
 #### Source Cursor
 
-Deferred additions to `metadata.source_to_bronze_checkpoint` or its earlier logical projection.
+Deferred additions to `control.source_to_bronze_checkpoint` or its earlier logical projection.
 
 | Column | Value | Description |
 |---|---|---|

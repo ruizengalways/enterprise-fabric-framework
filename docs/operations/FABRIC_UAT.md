@@ -16,18 +16,19 @@
 - With a UTC Spark session, verify the watermark baseline, lookback overlap, half-open range,
   advancement to the fixed invocation start, and rejection of invalid cursor state. Verify
   JDBC rejects a source-version claim.
-- Confirm FULL bypasses checkpoint state. Start two WATERMARK Runs for the same configuration,
-  including one with no existing checkpoint. Verify one acquires the lease and the other defers.
-  Let the lease expire, then verify a new Run can take over and the prior owner cannot renew,
-  advance or release that lease. Verify a second claim under the same table Run is rejected.
+- Confirm FULL bypasses checkpoint state. Submit two production requests to the parent and
+  verify only one proceeds at a time. Verify a second claim of the same prepared execution fails,
+  and stale versions cannot commit a checkpoint. Confirm the first successful incremental commit
+  creates one row in `control.source_to_bronze_checkpoint`.
 - Exercise schema rejection, quality reporting and reconciliation failure. Confirm table
-  identities agree across schema, quality, manifest, reconciliation and terminal evidence.
+  identities agree across schema, quality, manifest, reconciliation and terminal evidence. Confirm
+  the manifest and reconciliation use the same `batch_ref` as the stored candidate cursor.
   Compare replay of equal evidence with a conflicting replay.
 - Perform a later deliberate overlapping Run and verify the ordinary append can add duplicate rows.
 - Induce failures after a Delta commit and before manifest recording or cursor CAS. Verify
   available publication evidence survives and the cursor advances only after durable success.
 - For a company SQL profile, exercise the same entry point, identities and evidence.
-  Verify related writes commit atomically and lease renewal opens its own connection.
+  Verify related writes commit atomically.
 - If preparing Silver, apply the
   [Silver preparation DDL](../architecture/BRONZE_TO_SILVER_CONTROL_PLANE.md#silver-preparation-and-deferred-table-contracts)
   and exercise ready and skipped consumers with and without explicit upstream dependencies.

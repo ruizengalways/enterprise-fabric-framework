@@ -6,62 +6,50 @@ Supply CONTROL_PLANE_CONNECTION_STRING, SQL_STATEMENTS_DIRECTORY, and LOCAL_POST
 Set CONTROL_PLANE_MODE to select the control-plane backend. It defaults to DEV_LOCAL_SQL.
 The default JDBC endpoint is the repository's source_fixture on localhost.
 
-WATERMARK renews its checkpoint lease using a heartbeat.
+Use run_pipeline() in a notebook or the command-line arguments in a Spark Job Definition.
+Serialize production invocations through the parent pipeline.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
 import os
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import UTC, datetime
+from collections.abc import Mapping, Sequence
 from functools import partial
-from math import isfinite
-from time import monotonic
 
 from enterprise_fabric_framework.control_plane import (
-    BronzeRunAlreadyClaimedError,
     BronzeControlPlaneManager,
-    LeaseConflictError,
+    BronzeRunAlreadyClaimedError,
+    SilverControlPlaneManager,
     build_source_to_bronze_control_manager,
 )
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.core import validate_selection
-from enterprise_fabric_framework.orchestration.checkpoint_lease import (
-    CheckpointLeaseHeartbeat,
-    CheckpointLeaseRenewalError,
+from enterprise_fabric_framework.orchestration.bronze import (
+    BronzeTableComponents,
+    describe_bronze_failure,
+    preflight_blocked_result,
+    preflight_bronze_group,
 )
-from enterprise_fabric_framework.producer.capture import CaptureRequest, WatermarkCapture
-from enterprise_fabric_framework.producer.capture.base import boundary_reference
+from enterprise_fabric_framework.orchestration.parent import PipelineRequest, PipelineResult, run_parent
 from enterprise_fabric_framework.producer.contracts import (
-    BronzeManifestResult,
-    BronzeRunError,
-    BronzeRunStatus,
+    BronzeFeatures,
     ExecutionGroupResult,
-    ManifestCompletionState,
+    PreparedBronzeExecution,
     ProducerRunResult,
-    SourceBoundary,
-    SourceReadEvidence,
     execution_group_status,
 )
-from enterprise_fabric_framework.producer.readers import (
-    JdbcReader,
-    ReaderResolutionError,
-    SourceReaderResolver,
+from enterprise_fabric_framework.producer.readers import JdbcReader, SourceReaderResolver
+from enterprise_fabric_framework.producer.runtime import (
+    ProducerRuntimeError,
+    build_run_result,
+    cached_dataframe,
+    source_read_evidence,
 )
-from enterprise_fabric_framework.producer.runtime import ProducerRuntimeError
-from enterprise_fabric_framework.producer.writers import (
-    BronzeWriteRequest,
-    DefaultBronzeWriterResolver,
-)
-from enterprise_fabric_framework.quality import (
-    DataQualityStatus,
-    DefaultQualityEvaluatorResolver,
-    QualityRunResult,
-)
-from enterprise_fabric_framework.reconciliation import (
-    DefaultReconciliationEvaluatorResolver,
-    ReconciliationEvidence,
-)
-from enterprise_fabric_framework.schema import SchemaMode, SparkSchemaValidator
+from enterprise_fabric_framework.producer.writers import SparkDeltaCommitEvidenceResolver
 from enterprise_fabric_framework.utils.environment import (
     load_environment,
     read_env_bool,
@@ -75,495 +63,315 @@ POSTGRES_READER = "local_postgres_jdbc"
 def main() -> ExecutionGroupResult:
     """Run the configured PostgreSQL tables and return their group result."""
 
-    # -------------------------------------------------------------------------
     # Load the environment variables for this run
     # Read deployment values once before connecting to SQL or starting Spark.
-    # -------------------------------------------------------------------------
     env = os.environ
     load_environment(env.get("EFB_ENV_FILE"))
 
+    return ingest_postgresql(
+        execution_group_id=env.get("EXECUTION_GROUP_ID"),
+        source_to_bronze_config_ids=read_env_json_array(env, "SOURCE_TO_BRONZE_CONFIG_IDS"),
+    )
+
+
+def ingest_postgresql(
+    *,
+    execution_group_id: str | None,
+    source_to_bronze_config_ids: Sequence[str] | None,
+    features: BronzeFeatures | None = None,
+) -> ExecutionGroupResult:
+    """Preflight all selected tables, then read, check, publish and commit each one."""
+    env = os.environ
     control_plane_mode = env.get("CONTROL_PLANE_MODE", "DEV_LOCAL_SQL")
     connection_string = env.get("CONTROL_PLANE_CONNECTION_STRING", "")
     sql_statements_directory = env.get("SQL_STATEMENTS_DIRECTORY", "")
-    execution_group_id = env.get("EXECUTION_GROUP_ID")
-    source_to_bronze_config_ids = validate_selection(
-        execution_group_id, read_env_json_array(env, "SOURCE_TO_BRONZE_CONFIG_IDS"),
-    )
+    source_to_bronze_config_ids = validate_selection(execution_group_id, source_to_bronze_config_ids)
+    features = features or _bronze_features(env)
     verbose = read_env_bool(env, "VERBOSE", default=True)
-    lease_renewal_interval_seconds = float(env.get("LEASE_RENEWAL_INTERVAL_SECONDS", "120"))
 
-    spark_master = env.get("SPARK_MASTER", "local[*]")
-    spark_jars_packages = env.get("SPARK_JARS_PACKAGES")
+    if not connection_string.strip():
+        raise ValueError("CONTROL_PLANE_CONNECTION_STRING must be set")
+    if not sql_statements_directory.strip():
+        raise ValueError("SQL_STATEMENTS_DIRECTORY must be set")
+    log_level = logging.INFO if verbose else logging.WARNING
+    logging.basicConfig(level=log_level)
+    LOGGER.setLevel(log_level)
+
+    reader_resolver = _postgres_reader(control_plane_mode, env)
+
+    # Load the selected configurations from the control plane
+    # Build the configured SQL manager, check its connection, and read `configs`.
+    manager = build_source_to_bronze_control_manager(
+        control_plane_mode,
+        connection_string,
+        sql_statements_directory=sql_statements_directory,
+    )
+
+    if not manager.health_check(verbose=verbose):
+        raise RuntimeError("The control-plane health check returned no row")
+
+    configs = manager.load_configurations(
+        execution_group_id,
+        source_to_bronze_config_ids=source_to_bronze_config_ids,
+        features=features,
+    )
+
+    LOGGER.info("Loaded %d Source-to-Bronze configurations: %s", len(configs), ", ".join(configs))
+
+    # 1. Freeze the selected configurations under a fresh framework run ID.
+    prepared_run = manager.prepare_execution(
+        configurations=configs,
+        fabric_pipeline_run_id=env.get("FABRIC_PIPELINE_RUN_ID"),
+        fabric_operation_id=env.get("FABRIC_OPERATION_ID"),
+        execution_group_id=execution_group_id,
+        verbose=verbose,
+    )
+
+    # 2. Preflight the whole group before any table opens a source read.
+    components, failures = preflight_bronze_group(
+        prepared_run, resolve_reader=reader_resolver.resolve,
+        commit_evidence_resolver=SparkDeltaCommitEvidenceResolver(),
+    )
+
+    # 3. Run and finalize each prepared table in order.
+    results: list[ProducerRunResult] = []
+    for execution in prepared_run.executions:
+        config_id = execution.source_to_bronze_config_id
+        result = (
+            preflight_blocked_result(execution, failures) if failures
+            else _ingest_table(manager, execution, components[config_id])
+        )
+        manager.record_bronze_run_result(result)
+        results.append(result)
+
+    # 4. Finalize the group so the parent can pass its run ID to Silver preparation.
+    outcome = ExecutionGroupResult(
+        pipeline_run_id=prepared_run.pipeline_run_id,
+        status=execution_group_status(results),
+        run_results=tuple(results),
+    )
+    manager.record_execution_group_result(outcome)
+    return outcome
+
+
+def _ingest_table(
+    manager: BronzeControlPlaneManager,
+    execution: PreparedBronzeExecution,
+    components: BronzeTableComponents,
+) -> ProducerRunResult:
+    """Show the table workflow as explicit calls in the order activities would use them."""
+    run_id = execution.pipeline_run_id
+    config_id = execution.source_to_bronze_config_id
+    started_at = datetime.now(UTC)
+    reader, runtime = components.reader, components.runtime
+    requires_checkpoint = components.requires_checkpoint
+    source = execution.execution_spec.source_config
+    batch_ref = source_read = schema = quality = manifest = reconciliation = diagnostic = None
+
+    stage = "CLAIM"
+    try:
+        # Start the prepared table and load its last committed position for incremental reads.
+        manager.mark_bronze_run_running(
+            pipeline_run_id=run_id,
+            source_to_bronze_config_id=config_id,
+            requires_checkpoint=requires_checkpoint,
+        )
+        stage = "FETCH_CHECKPOINT"
+        checkpoint = (
+            manager.fetch_source_checkpoint(source_to_bronze_config_id=config_id)
+            if requires_checkpoint else None
+        )
+
+        # Plan and pin this read before reading any business rows.
+        stage = "PLAN_READ"
+        plan = reader.plan_read(
+            source, position=checkpoint.position if checkpoint else None, started_at=started_at,
+        )
+        stage = "PIN_READ_PLAN"
+        version = checkpoint.row_version if checkpoint else 0
+        pinned = manager.pin_read_plan(
+            pipeline_run_id=run_id,
+            source_to_bronze_config_id=config_id,
+            plan=plan,
+            expected_row_version=version,
+        )
+        batch_ref = pinned.batch_ref
+        LOGGER.info("run=%s config=%s batch=%s checkpoint_version=%s", run_id, config_id, batch_ref, version)
+
+        # Capture the Spark batch and register its candidate position.
+        stage = "READ_SOURCE"
+        original_plan = pinned.plan.canonical_hash()
+        batch = reader.read_batch(source, plan=pinned.plan)
+        if pinned.plan.canonical_hash() != original_plan:
+            raise ValueError("reader modified the pinned plan")
+        stage = "RECORD_CAPTURED_BATCH"
+        if (batch.next_position is not None) != requires_checkpoint:
+            raise ValueError("captured batch position does not match reader capabilities")
+        manager.record_captured_batch(
+            pipeline_run_id=run_id,
+            source_to_bronze_config_id=config_id,
+            batch_ref=batch_ref,
+            next_position=batch.next_position,
+        )
+
+        # This notebook shares a Spark frame. Separate Spark activities use a staged Delta batch.
+        stage = "PREPARE_BATCH"
+        with cached_dataframe(batch.dataframe) as dataframe:
+            source_read = source_read_evidence(execution, batch_ref, batch.source_row_count)
+
+            # Validate schema and persist the result before acting on a blocking failure.
+            stage = "VALIDATE_SCHEMA"
+            schema = runtime.validate_schema(execution, dataframe)
+            if schema is not None:
+                manager.record_schema_result(schema)
+                if not schema.passed:
+                    raise ProducerRuntimeError("SCHEMA_VALIDATION_FAILED", stage, retryable=False)
+
+            # Evaluate quality, persist diagnostics and determine which frame to publish.
+            stage = "EVALUATE_QUALITY"
+            evaluation = runtime.evaluate_quality(execution, dataframe)
+            if evaluation is not None:
+                quality = evaluation.result
+                if quality.evaluated_rows is not None:
+                    source_read = source_read.model_copy(update={"selected_rows": quality.evaluated_rows})
+                manager.record_quality_result(quality)
+            else:
+                stage = "COUNT_SOURCE_ROWS"
+            publication = runtime.prepare_publication(
+                dataframe, source_row_count=batch.source_row_count, quality=evaluation,
+            )
+            source_read = source_read.model_copy(update={"selected_rows": publication.selected_rows})
+
+            # Append to Bronze and save publication evidence before reconciliation.
+            stage = "PUBLISH_BRONZE"
+            manifest = runtime.publish(
+                execution, publication, batch_ref=batch_ref,
+                user_metadata=manager.build_commit_metadata(execution, batch_ref=batch_ref),
+            )
+            stage = "RECORD_MANIFEST"
+            manager.record_bronze_manifest_result(execution, manifest)
+
+        # Reconcile using the manifest counts and batch reference.
+        stage = "RECONCILE"
+        reconciliation = runtime.reconcile(execution, manifest)
+        manager.record_reconciliation_result(reconciliation, batch_ref=batch_ref)
+        if not reconciliation.passed:
+            raise ProducerRuntimeError("RECONCILIATION_CRITICAL_FAILURE", stage, retryable=False)
+
+        # Commit incremental progress after the batch has been published and reconciled.
+        if requires_checkpoint:
+            stage = "COMMIT_CHECKPOINT"
+            manager.commit_checkpoint(
+                pipeline_run_id=run_id,
+                source_to_bronze_config_id=config_id,
+                batch_ref=batch_ref,
+            )
+            LOGGER.info("run=%s config=%s batch=%s checkpoint_committed=true", run_id, config_id, batch_ref)
+    except BronzeRunAlreadyClaimedError:
+        raise
+    except Exception as error:
+        diagnostic = describe_bronze_failure(execution, batch_ref=batch_ref, stage=stage, error=error)
+
+    return build_run_result(
+        execution, source_read=source_read, schema_validation=schema, quality=quality,
+        manifest=manifest, reconciliation=reconciliation, error=diagnostic,
+    )
+
+
+def _bronze_features(env: Mapping[str, str]) -> BronzeFeatures:
+    return BronzeFeatures(
+        schema_enabled=read_env_bool(env, "ENABLE_SCHEMA", default=True),
+        data_quality=read_env_bool(env, "ENABLE_DATA_QUALITY", default=True),
+        reconciliation=read_env_bool(env, "ENABLE_RECONCILIATION", default=True),
+    )
+
+
+def _postgres_reader(control_plane_mode: str, env: Mapping[str, str]) -> SourceReaderResolver:
     postgres_jdbc_url = env.get(
         "LOCAL_POSTGRES_JDBC_URL", "jdbc:postgresql://127.0.0.1:5432/source_fixture",
     )
     postgres_jdbc_username = env.get("LOCAL_POSTGRES_JDBC_USERNAME", "source_test")
     postgres_jdbc_password = env.get("LOCAL_POSTGRES_JDBC_PASSWORD", "")
 
-    if not connection_string.strip():
-        raise ValueError("CONTROL_PLANE_CONNECTION_STRING must be set")
-    if not sql_statements_directory.strip():
-        raise ValueError("SQL_STATEMENTS_DIRECTORY must be set")
-    if not isfinite(lease_renewal_interval_seconds) or lease_renewal_interval_seconds <= 0:
-        raise ValueError("LEASE_RENEWAL_INTERVAL_SECONDS must be positive and finite")
-
-    log_level = logging.INFO if verbose else logging.WARNING
-    logging.basicConfig(level=log_level)
-    LOGGER.setLevel(log_level)
-
-    # -------------------------------------------------------------------------
-    # Load the selected configurations from the control plane
-    # Build the configured SQL manager, check its connection, and read `configs`.
-    # Reuse the manager's executor and loaded statements for evidence writes.
-    # -------------------------------------------------------------------------
-    manager = build_source_to_bronze_control_manager(
-        control_plane_mode,
-        connection_string,
-        sql_statements_directory=sql_statements_directory,
-    )
-    if not manager.health_check(verbose=verbose):
-        raise RuntimeError("The control-plane health check returned no row")
-    configs = manager.load_configurations(
-        execution_group_id,
-        source_to_bronze_config_ids=source_to_bronze_config_ids,
-    )
-    LOGGER.info("Loaded %d Source-to-Bronze configurations: %s", len(configs), ", ".join(configs))
-    sql = manager._sql
-    statements = manager._statements
-
-    # -------------------------------------------------------------------------
-    # Start Spark and supply the PostgreSQL reader settings
-    # Configure UTC timestamps and apply local Delta settings for development.
-    # The reader resolver uses the JDBC settings when preflight resolves a reader.
-    # -------------------------------------------------------------------------
     from pyspark.sql import SparkSession
 
     spark_builder = SparkSession.builder.appName("PostgreSQL to Bronze").config(
         "spark.sql.session.timeZone", "UTC",
     )
     if control_plane_mode != "FABRIC":
-        spark_builder = (
-            spark_builder.master(spark_master)
-            .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-            .config(
-                "spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"
-            )
+        spark_builder.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        spark_builder.config(
+            "spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
-    if spark_jars_packages:
-        spark_builder.config("spark.jars.packages", spark_jars_packages)
     spark = spark_builder.getOrCreate()
 
-    reader_resolver = SourceReaderResolver(
-        {
-            POSTGRES_READER: {
-                "spark": spark,
-                "url": postgres_jdbc_url,
-                "username": postgres_jdbc_username,
-                "password": postgres_jdbc_password,
-                "options": {"driver": "org.postgresql.Driver"},
-            },
-        }
+    return SourceReaderResolver({
+        POSTGRES_READER: lambda: JdbcReader(
+            spark,
+            url=postgres_jdbc_url,
+            username=postgres_jdbc_username,
+            password=postgres_jdbc_password,
+            options={"driver": "org.postgresql.Driver"},
+        ),
+    })
+
+
+def run_pipeline(request: PipelineRequest, *, features: BronzeFeatures | None = None) -> PipelineResult:
+    """Notebook entry point. Only a selected child opens its connections."""
+    load_environment(os.environ.get("EFB_ENV_FILE"))
+
+    def prepare_silver(**selection):
+        manager = SilverControlPlaneManager.from_connection_string(
+            os.environ.get("CONTROL_PLANE_MODE", "DEV_LOCAL_SQL"),
+            os.environ.get("CONTROL_PLANE_CONNECTION_STRING", ""),
+        )
+        return manager.prepare_execution(**selection)
+
+    return run_parent(
+        request,
+        run_bronze=partial(ingest_postgresql, features=features),
+        prepare_silver=prepare_silver,
     )
 
-    # -------------------------------------------------------------------------
-    # Register this run in the control plane
-    # Insert one control.pipeline_run row and one PREPARED row in
-    # control.source_to_bronze_run per selected table. Each table row captures
-    # the specification this run will use.
-    # -------------------------------------------------------------------------
-    prepared_run = manager.prepare_execution(
-        configurations=configs,
-        execution_group_id=execution_group_id,
-        verbose=verbose,
-    )
 
-    # -------------------------------------------------------------------------
-    # Preflight the whole group
-    # Resolve the reader, writer, and rule evaluators for each table. Validate
-    # the configured read mode, read arguments, and Bronze target identifier.
-    # Collect ready components and validation errors in memory as
-    # `table_components` and `preflight_failures`.
-    # The next section records failures or claims tables to begin execution.
-    # -------------------------------------------------------------------------
-    schema_validator = SparkSchemaValidator()
-    writer_resolver = DefaultBronzeWriterResolver()
-    quality_resolver = DefaultQualityEvaluatorResolver()
-    reconciliation_resolver = DefaultReconciliationEvaluatorResolver()
+def cli() -> None:
+    load_environment(os.environ.get("EFB_ENV_FILE"))
+    env = os.environ
 
-    preflight_failures: dict[str, BronzeRunError] = {}
-    table_components = {}
-    for execution in prepared_run.executions:
-        config_id = execution.source_to_bronze_config_id
-        spec = execution.execution_spec
-        error_code = "INVALID_SOURCE_PARAMETERS"
-        try:
-            reader = reader_resolver.resolve(spec.read_mode, spec.source_reader)
-            if not isinstance(reader, JdbcReader):
-                raise TypeError("The PostgreSQL launcher requires a JDBC reader")
-            read_args: dict[str, object] = {
-                "table_name": spec.source_ref,
-                "version": spec.boundary.source_version if spec.boundary else None,
-            }
-            if spec.watermark_column is not None:
-                if spec.schema_policy.mode is SchemaMode.STRICT and not any(
-                    column.name.casefold() == spec.watermark_column.casefold()
-                    for column in spec.schema_policy.columns
-                ):
-                    raise ValueError(
-                        f"watermark_column {spec.watermark_column!r} is missing from the schema"
-                    )
-                read_args.update(
-                    watermark_column=spec.watermark_column,
-                    lower_bound=spec.boundary.lower_bound if spec.boundary else None,
-                    upper_bound=spec.boundary.upper_bound if spec.boundary else None,
-                )
-            reader.validate_read(spec.read_mode, **read_args)
-            error_code = "UNSUPPORTED_CAPABILITY"
-            writer = writer_resolver.resolve(spec.bronze_writer)
-            error_code = "INVALID_BRONZE_TARGET"
-            writer.validate_target(spec.bronze_target)
-            error_code = "UNSUPPORTED_CAPABILITY"
-            quality = quality_resolver.resolve(spec.quality_rules) if spec.quality_rules else None
-            reconciler = reconciliation_resolver.resolve(spec.reconciliation_rules)
-            table_components[config_id] = (reader, writer, quality, reconciler)
-            LOGGER.info(
-                "config=%s stage=PREFLIGHT source=%s mode=%s target=%s",
-                config_id,
-                spec.source_ref,
-                spec.read_mode,
-                spec.bronze_target,
-            )
-        except Exception as error:
-            if isinstance(error, ReaderResolutionError):
-                error_code = error.code
-            LOGGER.error(
-                "Bronze preflight failed for %s: %s",
-                config_id, str(error) if isinstance(error, ValueError) else type(error).__name__,
-            )
-            preflight_failures[config_id] = BronzeRunError(
-                code=error_code, stage="VALIDATE_CAPABILITIES",
-            )
+    def config_ids(value: str):
+        ids = json.loads(value)
+        if not isinstance(ids, list):
+            raise argparse.ArgumentTypeError("config IDs must be a JSON array")
+        return ids
 
-    # -------------------------------------------------------------------------
-    # Execute tables and record their outcomes
-    # A preflight error blocks the whole group. Once preflight passes, each
-    # table has its own claim, data processing, and terminal result.
-    # -------------------------------------------------------------------------
-    results: list[ProducerRunResult] = []
-    for execution in prepared_run.executions:
-        run_id = execution.pipeline_run_id
-        config_id = execution.source_to_bronze_config_id
-        spec = execution.execution_spec
-
-        # Persist group preflight failures before any table can be claimed.
-        # Mark the invalid tables FAILED and the other tables DEFERRED.
-        if preflight_failures:
-            error = preflight_failures.get(config_id)
-            result = ProducerRunResult(
-                pipeline_run_id=run_id,
-                source_to_bronze_config_id=config_id,
-                status=BronzeRunStatus.FAILED if error else BronzeRunStatus.DEFERRED,
-                error=error or BronzeRunError(
-                    code="GROUP_PREFLIGHT_FAILED", stage="VALIDATE_CAPABILITIES",
-                ),
-            )
-            results.append(_record_table_result(manager, result))
-            continue
-
-        started = monotonic()
-        run_started_at = datetime.now(timezone.utc)
-        table = f"run={run_id} config={config_id}"
-        dataframe = source_read = schema_result = dq_result = manifest = reconciliation = None
-        holds_checkpoint_lease = False
-        heartbeat: CheckpointLeaseHeartbeat | None = None
-        run_error = None
-        status = BronzeRunStatus.SUCCEEDED
-        stage = "CLAIM"
-        reader, writer, quality, reconciler = table_components[config_id]
-        try:
-            # Claim this table. Move its control record to RUNNING and, for
-            # WATERMARK, obtain its checkpoint and start lease renewal.
-            cursor = manager.claim_bronze_run(execution)
-            holds_checkpoint_lease = spec.uses_cursor
-            if holds_checkpoint_lease:
-                heartbeat = CheckpointLeaseHeartbeat(
-                    partial(manager.renew_checkpoint_lease, execution),
-                    lease_renewal_interval_seconds,
-                )
-
-            # Define the source read. FULL selects the whole table. WATERMARK
-            # saves a fixed read interval based on the committed checkpoint.
-            if spec.read_mode == "FULL":
-                stage = "READ_SOURCE"
-                dataframe = reader.read_full(spec.source_ref).persist()
-                # The manifest still needs an audit reference for an unbounded read.
-                boundary = spec.boundary or SourceBoundary(
-                    source_boundary_ref=boundary_reference(CaptureRequest.from_spec(spec)),
-                )
-            else:
-                stage = "PIN_BOUNDARY"
-                selection = WatermarkCapture().build_boundary(
-                    CaptureRequest.from_spec(spec),
-                    cursor,
-                    run_started_at,
-                )
-                boundary = manager.resolve_source_boundary(execution, cursor, selection)
-                LOGGER.info(
-                    "%s stage=BOUNDARY lower=%s upper=%s checkpoint_version=%s",
-                    table,
-                    boundary.lower_bound,
-                    boundary.upper_bound,
-                    cursor.row_version,
-                )
-                stage = "READ_SOURCE"
-                assert spec.watermark_column is not None
-                dataframe = reader.read_watermark(
-                    spec.source_ref,
-                    watermark_column=spec.watermark_column,
-                    lower_bound=boundary.lower_bound,
-                    upper_bound=boundary.upper_bound,
-                    version=boundary.source_version,
-                ).persist()
-
-            source_read = SourceReadEvidence(
-                pipeline_run_id=run_id,
-                source_to_bronze_config_id=config_id,
-                source_ref=spec.source_ref,
-                capture_mode=spec.read_mode,
-                boundary=boundary,
-            )
-
-            # Validate the source schema and record the outcome in control SQL.
-            stage = "VALIDATE_SCHEMA"
-            schema_result = schema_validator.validate(dataframe, spec.schema_policy, run_id=run_id)
-            schema_result = schema_result.model_copy(
-                update={"source_to_bronze_config_id": config_id}
-            )
-            sql.execute(
-                statements["record_schema_result"], {"payload_json": schema_result.to_json()}
-            )
-            LOGGER.info("%s stage=SCHEMA passed=%s", table, schema_result.passed)
-            if not schema_result.passed:
-                raise ProducerRuntimeError("SCHEMA_VALIDATION_FAILED", stage, retryable=False)
-
-            # Evaluate data quality. The accepted DataFrame becomes the input
-            # to the Bronze write after the quality checks pass.
-            stage = "EVALUATE_QUALITY"
-            publish_frame = dataframe
-            if quality is not None:
-                evaluation = quality.evaluate(dataframe, run_id=run_id)
-                dq_result = evaluation.result.model_copy(
-                    update={"source_to_bronze_config_id": config_id}
-                )
-                publish_frame = evaluation.valid_dataframe
-            else:
-                row_count = dataframe.count()
-                dq_result = QualityRunResult(
-                    pipeline_run_id=run_id,
-                    source_to_bronze_config_id=config_id,
-                    overall_status=DataQualityStatus.PASSED,
-                    rule_results=(),
-                    evaluated_rows=row_count,
-                    accepted_rows=row_count,
-                )
-                LOGGER.info("%s stage=DQ status=SKIPPED", table)
-            input_rows, output_rows = dq_result.evaluated_rows, dq_result.accepted_rows
-            source_read = source_read.model_copy(update={"selected_rows": input_rows})
-            sql.execute(statements["record_quality_result"], {"payload_json": dq_result.to_json()})
-            for rule in dq_result.rule_results:
-                LOGGER.info(
-                    "%s stage=DQ rule=%s status=%s failed_rows=%d",
-                    table,
-                    rule.rule_id,
-                    rule.status,
-                    rule.failed_rows,
-                )
-            if dq_result.has_critical_failure:
-                raise ProducerRuntimeError("QUALITY_CRITICAL_FAILURE", stage, retryable=False)
-            if input_rows is None or input_rows != output_rows or dq_result.quarantined_rows:
-                raise ProducerRuntimeError("QUALITY_ROW_COUNT_MISMATCH", stage, retryable=False)
-
-            # Append to Bronze and record a manifest for the published data.
-            stage = "PUBLISH_BRONZE"
-            if holds_checkpoint_lease:
-                if heartbeat is not None:
-                    heartbeat.raise_if_failed()
-                manager.renew_checkpoint_lease(execution)
-            writer.write(BronzeWriteRequest(publish_frame, spec.bronze_target))
-            manifest = BronzeManifestResult(
-                pipeline_run_id=run_id,
-                source_to_bronze_config_id=config_id,
-                bronze_target=spec.bronze_target,
-                completion_state=ManifestCompletionState.COMPLETE,
-                source_boundary_ref=boundary.source_boundary_ref,
-                selected_rows=input_rows,
-                published_rows=output_rows,
-            )
-            sql.execute(
-                statements["record_bronze_manifest_result"],
-                {"payload_json": manifest.to_json()},
-            )
-            LOGGER.info(
-                "%s stage=PUBLISH target=%s rows=%s", table, spec.bronze_target, output_rows
-            )
-
-            # Reconcile the published data against the source read evidence.
-            stage = "RECONCILE"
-            if not spec.reconciliation_rules:
-                LOGGER.info("%s stage=RECONCILE status=SKIPPED", table)
-            reconciliation = reconciler.evaluate(
-                ReconciliationEvidence(
-                    input_rows=input_rows,
-                    output_rows=output_rows,
-                    input_ref=boundary.source_boundary_ref,
-                ),
-                run_id=run_id,
-            ).model_copy(update={"source_to_bronze_config_id": config_id})
-            if not spec.uses_cursor or not reconciliation.passed:
-                sql.execute(
-                    statements["record_reconciliation_result"],
-                    {"payload_json": reconciliation.to_json()},
-                )
-            for rule in reconciliation.rule_results:
-                LOGGER.info(
-                    "%s stage=RECONCILE rule=%s passed=%s expected=%s actual=%s",
-                    table,
-                    rule.rule_id,
-                    rule.passed,
-                    rule.expected_rows,
-                    rule.actual_rows,
-                )
-            if not reconciliation.passed:
-                raise ProducerRuntimeError(
-                    "RECONCILIATION_CRITICAL_FAILURE", stage, retryable=False
-                )
-
-            # After successful publication and reconciliation, advance the
-            # WATERMARK checkpoint and release its lease in control SQL.
-            if holds_checkpoint_lease:
-                stage = "ADVANCE_CHECKPOINT"
-                if heartbeat is not None:
-                    try:
-                        heartbeat.stop_and_check()
-                    finally:
-                        heartbeat = None
-                manager.renew_checkpoint_lease(execution)
-                manager.advance_source_cursor(
-                    execution,
-                    cursor,
-                    boundary,
-                    manifest,
-                    reconciliation,
-                )
-                holds_checkpoint_lease = False
-                LOGGER.info("%s stage=CHECKPOINT watermark=%s", table, boundary.upper_bound)
-            if dq_result.has_warnings or reconciliation.has_warnings:
-                status = BronzeRunStatus.SUCCEEDED_WITH_WARNINGS
-        except BronzeRunAlreadyClaimedError:
-            raise
-        except Exception as error:
-            status = BronzeRunStatus.FAILED
-            if isinstance(error, LeaseConflictError):
-                if manifest is None:
-                    status = BronzeRunStatus.DEFERRED
-                run_error = BronzeRunError(
-                    code="LEASE_CONFLICT" if manifest is None else "LEASE_LOST_AFTER_PUBLICATION",
-                    stage=stage,
-                    retryable=manifest is None,
-                )
-            elif isinstance(error, ProducerRuntimeError):
-                run_error = error.as_contract()
-            elif isinstance(error, CheckpointLeaseRenewalError):
-                run_error = BronzeRunError(
-                    code="LEASE_RENEWAL_FAILED", stage="VALIDATE_FENCING", retryable=True,
-                )
-            else:
-                run_error = BronzeRunError(code=f"{stage}_FAILED", stage=stage)
-            LOGGER.error(
-                "%s stage=%s status=%s code=%s error_type=%s",
-                table,
-                stage,
-                status,
-                run_error.code,
-                type(error).__name__,
-            )
-        finally:
-            # Stop renewal, release any remaining lease, and unpersist the
-            # Spark DataFrame before moving to the next table.
-            if heartbeat is not None:
-                try:
-                    heartbeat.stop_and_check()
-                except Exception as error:
-                    LOGGER.error(
-                        "%s stage=LEASE_RENEWAL error_type=%s", table, type(error).__name__
-                    )
-                    if run_error is None:
-                        status = BronzeRunStatus.FAILED
-                        run_error = BronzeRunError(
-                            code="LEASE_RENEWAL_FAILED", stage="LEASE_RENEWAL"
-                        )
-            if holds_checkpoint_lease:
-                try:
-                    manager.release_checkpoint_lease(execution)
-                except Exception as error:
-                    LOGGER.warning("%s Could not release checkpoint lease (%s)", table, type(error).__name__)
-            if dataframe is not None:
-                try:
-                    dataframe.unpersist()
-                except Exception as error:
-                    LOGGER.warning("%s DataFrame cleanup failed (%s)", table, type(error).__name__)
-
-        # Save this table's final status and evidence for the current run.
-        result = ProducerRunResult(
-            pipeline_run_id=run_id,
-            source_to_bronze_config_id=config_id,
-            status=status,
-            source_read=source_read,
-            schema_validation=schema_result,
-            quality=dq_result,
-            manifest=manifest,
-            reconciliation=reconciliation,
-            error=run_error,
+    parser = argparse.ArgumentParser(description=__doc__)
+    feature_flags = {
+        "--schema": "schema_enabled",
+        "--data-quality": "data_quality",
+        "--reconciliation": "reconciliation",
+    }
+    for option, field in feature_flags.items():
+        parser.add_argument(
+            option, dest=field, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+            help="override the module setting for this Bronze run",
         )
-        result = _record_table_result(manager, result)
-        results.append(result)
-        LOGGER.info(
-            "%s stage=FINISH status=%s elapsed_seconds=%.2f",
-            table,
-            result.status,
-            monotonic() - started,
-        )
-
-    # -------------------------------------------------------------------------
-    # Finalize the pipeline run
-    # Summarize the table results, persist the group outcome, and return it to
-    # the caller so an outer job can decide how to handle partial failure.
-    # -------------------------------------------------------------------------
-    group_result = ExecutionGroupResult(
-        pipeline_run_id=prepared_run.pipeline_run_id,
-        status=execution_group_status(results),
-        run_results=tuple(results),
-    )
-    manager.record_execution_group_result(group_result)
-    return group_result
+    parser.add_argument("--run-mode", choices=("all", "bronze_only", "silver_only"),
+                        default=env.get("RUN_MODE", "bronze_only"))
+    parser.add_argument("--execution-group-id", default=env.get("EXECUTION_GROUP_ID"))
+    parser.add_argument("--bronze-config-ids", type=config_ids, default=env.get("SOURCE_TO_BRONZE_CONFIG_IDS"))
+    parser.add_argument("--silver-config-ids", type=config_ids, default=env.get("BRONZE_TO_SILVER_CONFIG_IDS"))
+    parser.add_argument("--upstream-bronze-run-id", default=env.get("UPSTREAM_BRONZE_RUN_ID"))
+    args = vars(parser.parse_args())
+    overrides = {field: args.pop(field) for field in feature_flags.values() if field in args}
+    request = PipelineRequest.model_validate(args)
+    features = None
+    if request.run_mode != "silver_only":
+        features = replace(_bronze_features(env), **overrides)
+    result = run_pipeline(request, features=features)
+    print(result.to_json())
+    if result.bronze and result.bronze.status in ("PARTIAL_FAILURE", "DEFERRED"):
+        raise SystemExit(1)
 
 
-def _record_table_result(
-    manager: BronzeControlPlaneManager, result: ProducerRunResult,
-) -> ProducerRunResult:
-    try:
-        manager.record_bronze_run_result(result)
-    except Exception as error:
-        LOGGER.error(
-            "run=%s config=%s stage=PERSIST_RESULT error_type=%s",
-            result.pipeline_run_id, result.source_to_bronze_config_id, type(error).__name__,
-        )
-        return result.model_copy(update={
-            "status": BronzeRunStatus.FAILED,
-            "error": BronzeRunError(code="RESULT_PERSISTENCE_FAILED", stage="PERSIST_RESULT"),
-        })
-    return result
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__" and "__file__" in globals():
+    cli()

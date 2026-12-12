@@ -9,6 +9,7 @@ from typing import Any, Literal, TypeVar
 Result = TypeVar("Result")
 SqlParameters = Mapping[str, object]
 SqlRow = dict[str, object]
+FetchRows = Callable[[str, SqlParameters], tuple[SqlRow, ...]]
 LOGGER = logging.getLogger(__name__)
 
 
@@ -47,6 +48,19 @@ class SqlExecutor:
 
     def fetch_all(self, statement: str, parameters: SqlParameters) -> tuple[SqlRow, ...]:
         return self._run_one(statement, parameters, collect=_all, write=False)
+
+    def read_consistently(self, operation: Callable[[FetchRows], Result]) -> Result:
+        """Read related SQL Server metadata on one connection at serializable isolation."""
+        def read(cursor: Any) -> Result:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+
+            def fetch(statement: str, parameters: SqlParameters) -> tuple[SqlRow, ...]:
+                sql, values = _bind_named_parameters(statement, parameters, self._placeholder)
+                return _execute_and_collect(cursor, sql, values, _all)
+
+            return operation(fetch)
+
+        return self._with_cursor(read, write=True)
 
     def execute(self, statement: str, parameters: SqlParameters) -> int:
         return self.execute_batch((SqlCommand(statement, parameters),))
@@ -105,15 +119,7 @@ class SqlExecutor:
         sql, values = _bind_named_parameters(statement, parameters, self._placeholder)
 
         def apply(cursor: Any) -> Result:
-            cursor.execute(sql, values)
-            # A T-SQL batch can return row counts before its result projection.
-            advance = getattr(cursor, "nextset", None)
-            while cursor.description is None and callable(advance):
-                if not advance():
-                    return collect(cursor)
-            value = collect(cursor)
-            _drain_results(cursor)
-            return value
+            return _execute_and_collect(cursor, sql, values, collect)
 
         return self._with_cursor(apply, write=write)
 
@@ -134,6 +140,20 @@ class SqlExecutor:
             raise
         _close_resources(cursor, connection, suppress=False)
         return result
+
+
+def _execute_and_collect(
+    cursor: Any, sql: str, values: tuple[object, ...], collect: Callable[[Any], Result],
+) -> Result:
+    cursor.execute(sql, values)
+    # A T-SQL batch can return row counts before its result projection.
+    advance = getattr(cursor, "nextset", None)
+    while cursor.description is None and callable(advance):
+        if not advance():
+            return collect(cursor)
+    value = collect(cursor)
+    _drain_results(cursor)
+    return value
 
 
 def _all(cursor: Any) -> tuple[SqlRow, ...]:

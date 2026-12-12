@@ -44,7 +44,7 @@ class PreparedSilverExecutionGroup(JsonContract):
     """Fresh Silver preparation; readiness does not imply data has been processed."""
 
     pipeline_run_id: str = Field(min_length=1)
-    execution_group_id: str = Field(min_length=1)
+    execution_group_id: str | None = Field(default=None, min_length=1)
     upstream_bronze_run_id: str | None = Field(default=None, min_length=1)
     ignore_dependencies: bool = False
     executions: tuple[PreparedSilverExecution, ...]

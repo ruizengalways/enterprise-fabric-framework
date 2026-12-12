@@ -3,13 +3,37 @@
 from hashlib import sha256
 from typing import Any
 
-from enterprise_fabric_framework.producer.capture.sql_server_cdc import (
-    UNINITIALIZED_LSN,
-    sql_server_lsn,
-)
-from enterprise_fabric_framework.producer.contracts import SourceBoundary
+from datetime import datetime
+import re
 
-from .reader import DataFrame, SourceReader, SourceReaderError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
+from enterprise_fabric_framework.schema import FrozenSchemaPolicy
+
+from .reader import CapturedBatch, DataFrame, ReadCapabilities, SourceReader, SourceReaderError
+
+SQL_SERVER_CDC_CURSOR_REF = "cursor.sql_server_cdc@1"
+UNINITIALIZED_LSN = "0x00000000000000000000"
+
+
+def sql_server_lsn(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{20}", value):
+        raise ValueError("SQL Server CDC requires a binary(10) LSN in hexadecimal notation")
+    return value.lower()
+
+
+class _CdcReadPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lower_bound: str
+    upper_bound: str
+    source_version: int = Field(ge=0, strict=True)
+
+    @field_validator("lower_bound", "upper_bound")
+    @classmethod
+    def normalize_lsn(cls, value: str) -> str:
+        return sql_server_lsn(value)
 
 
 class SqlServerCdcReader(SourceReader):
@@ -26,23 +50,53 @@ class SqlServerCdcReader(SourceReader):
             "driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver",
         }
 
-    def prepare_boundary(self, source_object: str, boundary: SourceBoundary) -> SourceBoundary:
-        instance = _capture_instance(source_object)
-        checkpoint = sql_server_lsn(boundary.lower_bound)
+    def validate_config(
+        self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
+    ) -> ReadCapabilities:
+        self._read_method_name(config.read_mode)
+        _capture_instance(config.source_ref)
+        if config.reader_options:
+            raise ValueError("SQL Server CDC does not accept reader options")
+        return ReadCapabilities(requires_checkpoint=True)
+
+    def plan_read(
+        self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,
+    ) -> ReadPlan:
+        checkpoint = UNINITIALIZED_LSN
+        source_version = None
+        if position is not None:
+            if position.schema_ref != SQL_SERVER_CDC_CURSOR_REF:
+                raise ValueError("unexpected SQL Server CDC cursor schema")
+            checkpoint = sql_server_lsn(position.payload.get("lsn"))
+            source_version = position.payload.get("source_version")
+            if type(source_version) is not int or source_version < 0 or checkpoint == UNINITIALIZED_LSN:
+                raise ValueError("invalid SQL Server CDC cursor")
+
+        instance = _capture_instance(config.source_ref)
         retained_min, captured_max, next_lsn, version = self._positions(instance, checkpoint)
-        if boundary.source_version is not None and boundary.source_version != version:
+        if source_version is not None and source_version != version:
             raise SourceReaderError("CDC_CAPTURE_INSTANCE_CHANGED")
         lower = retained_min if checkpoint == UNINITIALIZED_LSN else next_lsn
         if lower < retained_min:
             raise SourceReaderError("CDC_RETENTION_GAP")
-        if captured_max < checkpoint:
+        if captured_max < checkpoint or captured_max == UNINITIALIZED_LSN:
             raise SourceReaderError("CDC_SOURCE_POSITION_REGRESSED")
-        identity = f"{boundary.source_boundary_ref}:{version}:{lower}:{captured_max}"
-        return SourceBoundary(
-            source_boundary_ref="capture://" + sha256(identity.encode()).hexdigest(),
-            source_version=version,
-            lower_bound=lower,
-            upper_bound=captured_max,
+        return ReadPlan(payload=_CdcReadPlan(
+            lower_bound=lower, upper_bound=captured_max, source_version=version,
+        ).model_dump(mode="json"))
+
+    def read_batch(self, config: SourceReadConfig, *, plan: ReadPlan) -> CapturedBatch:
+        selection = _CdcReadPlan.model_validate(plan.payload)
+        dataframe = self.read_cdc(
+            config.source_ref, lower_bound=selection.lower_bound, upper_bound=selection.upper_bound,
+            version=selection.source_version,
+        )
+        return CapturedBatch(
+            dataframe,
+            next_position=CursorPosition(
+                schema_ref=SQL_SERVER_CDC_CURSOR_REF,
+                payload={"lsn": selection.upper_bound, "source_version": selection.source_version},
+            ),
         )
 
     def read_cdc(

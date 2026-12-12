@@ -5,31 +5,20 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Mapping
-from math import isfinite
 
 from enterprise_fabric_framework.control_plane import build_source_to_bronze_control_manager
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.core import validate_selection
+from enterprise_fabric_framework.orchestration.bronze import run_bronze_group
 from enterprise_fabric_framework.orchestration.fabric_runtime import resolve_fabric_activity_ids
-from enterprise_fabric_framework.producer.capture import DefaultCaptureMethodResolver
-from enterprise_fabric_framework.producer.contracts import (
-    ExecutionGroupResult,
-    ExecutionGroupStatus,
-    ProducerExecutionSpec,
-)
+from enterprise_fabric_framework.producer.contracts import BronzeFeatures, ExecutionGroupResult, ExecutionGroupStatus
 from enterprise_fabric_framework.producer.readers import (
     DeltaSharingReader,
     JdbcReader,
     SourceReader,
+    SourceReaderResolver,
     SqlServerCdcReader,
 )
-from enterprise_fabric_framework.producer.runtime import ProducerRuntime
-from enterprise_fabric_framework.producer.writers import (
-    DefaultBronzeWriterResolver,
-    SparkDeltaCommitEvidenceResolver,
-)
-from enterprise_fabric_framework.quality import DefaultQualityEvaluatorResolver
-from enterprise_fabric_framework.reconciliation import DefaultReconciliationEvaluatorResolver
-from enterprise_fabric_framework.schema import SparkSchemaValidator
+from enterprise_fabric_framework.producer.writers import SparkDeltaCommitEvidenceResolver
 from enterprise_fabric_framework.utils.environment import (
     load_environment,
     read_env_bool,
@@ -45,19 +34,10 @@ def _required(environment: Mapping[str, str], name: str) -> str:
 
 
 def main() -> ExecutionGroupResult:
-    try:
-        from enterprise_fabric_framework.orchestration import (
-            ProducerExecutionDependencies,
-            ProducerExecutionGroupRunner,
-            build_runtime,
-        )
-    except ImportError:
-        raise SystemExit("The Delta Sharing launcher is under development.") from None
-
     env = os.environ
     load_environment(env.get("EFB_ENV_FILE"))
 
-    control_plane_mode = env.get("CONTROL_PLANE_MODE", "")
+    control_plane_mode = env.get("CONTROL_PLANE_MODE", "DEV_LOCAL_SQL")
     connection_string = env.get("CONTROL_PLANE_CONNECTION_STRING", "")
     sql_statements_directory = env.get("SQL_STATEMENTS_DIRECTORY", "")
     execution_group_id = env.get("EXECUTION_GROUP_ID")
@@ -65,7 +45,6 @@ def main() -> ExecutionGroupResult:
         execution_group_id, read_env_json_array(env, "SOURCE_TO_BRONZE_CONFIG_IDS"),
     )
     verbose = read_env_bool(env, "VERBOSE", default=True)
-    lease_renewal_interval_seconds = float(env.get("LEASE_RENEWAL_INTERVAL_SECONDS", "120"))
     fabric_pipeline_run_id = env.get("FABRIC_PIPELINE_RUN_ID")
     fabric_operation_id = env.get("FABRIC_OPERATION_ID")
     spark_master = env.get("SPARK_MASTER", "local[*]")
@@ -75,8 +54,6 @@ def main() -> ExecutionGroupResult:
         raise ValueError("CONTROL_PLANE_CONNECTION_STRING must be set")
     if not sql_statements_directory.strip():
         raise ValueError("SQL_STATEMENTS_DIRECTORY must be set")
-    if not isfinite(lease_renewal_interval_seconds) or lease_renewal_interval_seconds <= 0:
-        raise ValueError("LEASE_RENEWAL_INTERVAL_SECONDS must be positive and finite")
 
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING)
     manager = build_source_to_bronze_control_manager(
@@ -95,6 +72,11 @@ def main() -> ExecutionGroupResult:
     configurations = manager.load_configurations(
         execution_group_id,
         source_to_bronze_config_ids=source_to_bronze_config_ids,
+        features=BronzeFeatures(
+            schema_enabled=read_env_bool(env, "ENABLE_SCHEMA", default=True),
+            data_quality=read_env_bool(env, "ENABLE_DATA_QUALITY", default=True),
+            reconciliation=read_env_bool(env, "ENABLE_RECONCILIATION", default=True),
+        ),
     )
 
     from pyspark.sql import SparkSession
@@ -115,7 +97,6 @@ def main() -> ExecutionGroupResult:
         builder = builder.config("spark.jars.packages", spark_jars_packages)
     spark = builder.getOrCreate()
 
-    required_readers = {spec.source_reader for spec in configurations.values()}
     reader_factories: dict[str, Callable[[], SourceReader]] = {
         "partner_share": lambda: DeltaSharingReader(
             spark,
@@ -149,43 +130,19 @@ def main() -> ExecutionGroupResult:
             options={"driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver"},
         ),
     }
-    configured_reader_names = required_readers & reader_factories.keys()
-    readers: dict[str, SourceReader] = {}
-    reader_errors: dict[str, Exception] = {}
-    for reader_name in sorted(configured_reader_names):
-        try:
-            readers[reader_name] = reader_factories[reader_name]()
-        except Exception as error:
-            reader_errors[reader_name] = error
+    resolver = SourceReaderResolver(reader_factories)
     execution_group = manager.prepare_execution(
         configurations=configurations,
         execution_group_id=execution_group_id,
         fabric_pipeline_run_id=fabric_pipeline_run_id,
         fabric_operation_id=fabric_operation_id,
         verbose=verbose,
-        source_reader_names=configured_reader_names,
     )
 
-    dependencies = ProducerExecutionDependencies(
-        source_readers=readers,
-        schema_validator=SparkSchemaValidator(),
-        quality_evaluator_resolver=DefaultQualityEvaluatorResolver(),
-        bronze_writer_resolver=DefaultBronzeWriterResolver(),
-        reconciliation_evaluator_resolver=DefaultReconciliationEvaluatorResolver(),
-        capture_method_resolver=DefaultCaptureMethodResolver(),
+    outcome = run_bronze_group(
+        manager, execution_group, resolve_reader=resolver.resolve,
         commit_evidence_resolver=SparkDeltaCommitEvidenceResolver(),
     )
-
-    def runtime_builder(spec: ProducerExecutionSpec) -> ProducerRuntime:
-        if reader_error := reader_errors.get(spec.source_reader):
-            raise reader_error
-        return build_runtime(spec, dependencies)
-
-    runner = ProducerExecutionGroupRunner(
-        manager, manager.result_handler, runtime_builder,
-        lease_renewal_interval_seconds=lease_renewal_interval_seconds,
-    )
-    outcome = runner.run(execution_group)
     print(f"Bronze Run {outcome.pipeline_run_id} finished with {outcome.status.value}.")
     return outcome
 

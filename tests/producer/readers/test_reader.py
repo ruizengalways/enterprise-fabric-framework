@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from enterprise_fabric_framework.producer.capture import SqlServerCdcCapture
 from enterprise_fabric_framework.producer.contracts import ProducerExecutionSpec
 from enterprise_fabric_framework.producer.readers.connection_health import (
     ConnectionHealth,
@@ -19,9 +18,6 @@ from enterprise_fabric_framework.producer.readers.reader import (
     SnapshotSourceReader,
     SourceReader,
 )
-from enterprise_fabric_framework.producer.runtime import ProducerRuntime, ProducerRuntimeError
-from enterprise_fabric_framework.producer.writers.event_log import DeltaEventLogWriter
-from enterprise_fabric_framework.schema import SparkSchemaValidator
 
 
 class _Predicate:
@@ -111,30 +107,15 @@ class SourceReaderTests(unittest.TestCase):
             reader.read("CDC", table_name="share.schema.bike_trips", lower_bound=1, upper_bound=2)
         self.assertIsNone(spark.read.format_name)
 
-    def test_runtime_rejects_a_mode_outside_the_readers_capabilities_at_preflight(self) -> None:
-        spec = ProducerExecutionSpec.model_validate({
-            "source_reader": "bike_delta_sharing",
-            "source_ref": "share.schema.bike_trips",
-            "bronze_target": "bronze.bike_trips",
-            "bronze_writer": "delta_event_log@1",
-            "read_mode": "CDC",
-            "schema_policy": {"schema_ref": "bike_trips", "mode": "STRICT", "columns": []},
-        })
+    def test_managed_preflight_rejects_a_mode_outside_reader_capabilities(self) -> None:
+        spec = ProducerExecutionSpec(
+            source_reader="bike_delta_sharing", source_ref="share.schema.bike_trips",
+            bronze_target="bronze.bike_trips", bronze_writer="delta_event_log@1", read_mode="CDC",
+        )
         spark = _SparkSession(_DataFrame())
-
-        with self.assertRaises(ProducerRuntimeError) as error:
-            ProducerRuntime(
-                execution_spec=spec,
-                reader=DeltaSharingReader(spark, profile_path="profile.json"),
-                capture_method=SqlServerCdcCapture(),
-                writer=DeltaEventLogWriter(),
-                schema_validator=SparkSchemaValidator(),
-                quality_evaluator=None,
-                reconciliation_evaluator=None,
-            )
-
-        self.assertEqual(error.exception.code, "READER_CAPTURE_MODE_UNSUPPORTED")
-        self.assertEqual(error.exception.stage, "VALIDATE_CAPABILITIES")
+        reader = DeltaSharingReader(spark, profile_path="profile.json")
+        with self.assertRaises(NotImplementedError):
+            reader.validate_config(spec.source_config, schema_policy=None)
         self.assertIsNone(spark.read.format_name)
 
     def test_delta_sharing_full_read_calls_subclass_at_the_pinned_version(self) -> None:

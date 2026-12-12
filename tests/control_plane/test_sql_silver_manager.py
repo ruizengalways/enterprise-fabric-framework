@@ -2,10 +2,8 @@ import json
 
 import pytest
 
-from enterprise_fabric_framework.control_plane import (
-    ControlPlaneManager,
+from enterprise_fabric_framework.control_plane.bronze_to_silver_control_plane import (
     SilverControlPlaneManager,
-    SqlSilverControlPlaneManager,
     default_silver_sql,
 )
 from examples.prepare_bronze_to_silver_execution_group import (
@@ -18,7 +16,6 @@ def config(name):
     return {
         "bronze_to_silver_config_id": name,
         "dataset_id": name,
-        "contract_version": 1,
         "bronze_relation_ref": f"bronze.{name}",
         "silver_relation_ref": f"silver.{name}",
         "checkpoint_ref": f"checkpoints/{name}",
@@ -35,7 +32,7 @@ class Executor:
         self.writes = []
         self.fail_write = False
 
-    def _fetch_all(self, statement, parameters):
+    def fetch_all(self, statement, parameters):
         self.reads.append(parameters)
         profile = default_silver_sql()
         if statement == profile.load_configuration:
@@ -45,7 +42,7 @@ class Executor:
         assert statement == profile.load_upstream_results
         return self.results
 
-    def _execute(self, statement, parameters):
+    def execute(self, statement, parameters):
         assert statement == default_silver_sql().allocate_execution
         if self.fail_write:
             raise RuntimeError("SQL unavailable")
@@ -54,9 +51,9 @@ class Executor:
 
 
 def manager(executor):
-    return SqlSilverControlPlaneManager(
-        lambda: None, sql_executor_factory=lambda factory: executor,
-    )
+    adapter = SilverControlPlaneManager(lambda: None)
+    adapter._sql = executor
+    return adapter
 
 
 def dependency(silver, bronze):
@@ -113,13 +110,12 @@ def test_nonexistent_or_unfinished_upstream_rejected_before_allocation():
 def test_explicit_override_is_audited_without_upstream_lookup_or_snapshot():
     executor = Executor([config("a")], [dependency("a", "b")])
     prepared = manager(executor).prepare_execution(
-        "silver", ignore_dependencies=True, save_snapshot=False,
+        "silver", ignore_dependencies=True,
     )
     assert prepared.ignore_dependencies
     assert prepared.executions[0].status == "READY"
     assert prepared.executions[0].config.dependency_config_ids == ("b",)
     assert len(executor.reads) == 2
-    assert executor.writes[0]["snapshot_json"] is None
     assert json.loads(executor.writes[0]["payload_json"])["ignore_dependencies"] == 1
 
 
@@ -147,6 +143,23 @@ def test_persistence_failure_is_not_reported_as_success():
         manager(executor).prepare_execution("silver")
 
 
-def test_linear_manager_inheritance():
-    assert SilverControlPlaneManager.__bases__ == (ControlPlaneManager,)
-    assert SqlSilverControlPlaneManager.__bases__ == (SilverControlPlaneManager,)
+@pytest.mark.parametrize("group", [None, "crm"])
+def test_targeted_silver_selection_reads_only_selected_dependencies(group):
+    executor = Executor([config("orders")], [dependency("orders", "pg_orders")], [
+        {"source_to_bronze_config_id": "pg_orders", "status": "SUCCEEDED"},
+    ])
+    selected = manager(executor).prepare_execution(
+        group, bronze_to_silver_config_ids=["orders"], upstream_bronze_run_id="B104",
+    )
+    assert selected.execution_group_id == group
+    assert selected.executions[0].status == "READY"
+    assert json.loads(executor.reads[0]["config_ids_json"]) == ["orders"]
+    assert json.loads(executor.reads[1]["config_ids_json"]) == ["orders"]
+    assert json.loads(executor.writes[0]["payload_json"])["upstream_bronze_run_id"] == "B104"
+
+
+def test_missing_explicit_id_prevents_partial_silver_allocation():
+    executor = Executor([config("orders")])
+    with pytest.raises(LookupError):
+        manager(executor).prepare_execution(bronze_to_silver_config_ids=["orders", "missing"])
+    assert not executor.writes

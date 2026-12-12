@@ -6,9 +6,7 @@ from datetime import UTC, datetime
 
 from pyspark.sql import SparkSession, functions as F
 
-from enterprise_fabric_framework.producer.capture import CaptureRequest
-from enterprise_fabric_framework.producer.capture.sql_server_cdc import SqlServerCdcCapture
-from enterprise_fabric_framework.producer.contracts import SourceCursor
+from enterprise_fabric_framework.producer.contracts import SourceReadConfig
 from enterprise_fabric_framework.producer.readers import JdbcReader, SqlServerCdcReader
 from enterprise_fabric_framework.utils.temporal import utc_timestamp
 
@@ -20,26 +18,13 @@ def show_native_changes(spark: SparkSession, options: dict[str, str]) -> None:
         username=options["user"],
         password=options["password"],
     )
-    capture_instance = "dbo_customer"
-    selection = SqlServerCdcCapture().build_boundary(
-        CaptureRequest(
-            source_ref=capture_instance,
-            source_reader_name="sql_server_cdc",
-            capture_mode="CDC",
-        ),
-        SourceCursor(),
-        datetime.now(UTC),
-    )
-    bounds = reader.prepare_boundary(capture_instance, selection)
-    assert bounds.source_version is not None
-    rows = reader.read(
-        "CDC", table_name=capture_instance, lower_bound=bounds.lower_bound,
-        upper_bound=bounds.upper_bound, version=bounds.source_version,
-    ).dataframe
+    config = SourceReadConfig(source_ref="dbo_customer", read_mode="CDC")
+    plan = reader.plan_read(config, position=None, started_at=datetime.now(UTC))
+    rows = reader.read_batch(config, plan=plan).dataframe
     order = ("__$start_lsn", "__$seqval", "__$operation", "customer_id")
     latest = rows.orderBy(*(F.desc(column) for column in order)).limit(20)
     print(
-        f"Native CDC for dbo.customer through {bounds.upper_bound} (latest 20 row images)",
+        f"Native CDC for dbo.customer through {plan.payload['upper_bound']} (latest 20 row images)",
         flush=True,
     )
     latest.orderBy(*order).select(

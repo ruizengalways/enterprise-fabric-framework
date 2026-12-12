@@ -6,46 +6,37 @@ selected table. It then claims and processes each table in an explicit loop and 
 result. The entry point chooses its SQL backend using `CONTROL_PLANE_MODE`. Selection and allocation follow the
 [Bronze control-plane contract](SOURCE_TO_BRONZE_CONTROL_PLANE.md).
 
-## Parent entry point and targeted runs
+## Run the PostgreSQL entry point
 
-The production schedule and manual operators invoke the same parent pipeline. Set its concurrency
-to one and wait for each child to finish. Give development runs separate checkpoint configurations.
-Independent tables in a single run can still execute in parallel in a deployment adapter.
+Use the [parent launcher](../../examples/run_postgresql_pipeline.py) for scheduled and manual
+invocations. It owns CLI parsing and delegates routing to `run_parent`. The Bronze module
+contains the workflow. From the Spark development container, run the registered group or one table.
+These configuration IDs are installed by `make dev-local-postgres`.
 
-The PostgreSQL example exposes `run_pipeline(request, features=...)` for a Notebook and a CLI for
-a Spark Job Definition. A Fabric parent with separate child activities can forward the same
-request fields. The framework allocates its own Bronze run ID. Pass that ID to Silver after
-Bronze finalization, including a finalized partial failure so independent consumers can be prepared.
-
-| Operation | Parent arguments |
-|---|---|
-| Scheduled group, both layers | `--run-mode all --execution-group-id crm_daily` |
-| Fresh Bronze run for one table | `--run-mode bronze_only --bronze-config-ids '["pg_orders"]'` |
-| Prepare one Silver consumer against a completed run | `--run-mode silver_only --silver-config-ids '["orders_scd2"]' --upstream-bronze-run-id B104` |
-| Refresh one producer and prepare one consumer | `--run-mode all --bronze-config-ids '["pg_orders"]' --silver-config-ids '["orders_scd2"]'` |
-
-Use `RUN_MODE`, `EXECUTION_GROUP_ID`, `SOURCE_TO_BRONZE_CONFIG_IDS`, `BRONZE_TO_SILVER_CONFIG_IDS`
-and `UPSTREAM_BRONZE_RUN_ID` for environment-based deployment. The file's default mode is
-`bronze_only` for existing PostgreSQL jobs. A supplied group restricts explicit IDs to that group.
-Without a group, a targeted `all` request requires IDs for both layers. With a group,
-a layer without explicit IDs selects its enabled configurations in that group. Silver currently returns **preparation**
-(`READY` or `SKIPPED` per consumer). A dependency requires a successful matching table in the
-specified completed Bronze run. See the [Silver contract](BRONZE_TO_SILVER_CONTROL_PLANE.md).
-
-SJD arguments `--no-schema`, `--no-data-quality` and `--no-reconciliation` disable modules for
-that invocation. Their positive forms enable them. A notebook can load the template in a cell
-and call it explicitly from the next cell.
-
-```python
-request = PipelineRequest(run_mode="bronze_only", bronze_config_ids=("pg_orders",))
-result = run_pipeline(request, features=BronzeFeatures(
-    schema_enabled=False, data_quality=True, reconciliation=False,
-))
+```bash
+python -m examples.run_postgresql_pipeline --run-mode bronze_only --execution-group-id local_postgresql
+python -m examples.run_postgresql_pipeline --run-mode bronze_only --bronze-config-ids '["local_postgresql_watermark"]'
 ```
 
-The standalone CLI prints the result as JSON and exits unsuccessfully for partial or deferred
-Bronze outcomes. A notebook orchestration adapter should inspect the returned result when
-selecting its success and failure branches.
+A group supplied through `EXECUTION_GROUP_ID` or the CLI also restricts explicit IDs to that group.
+A notebook can invoke the same workflow using the public entry point.
+
+```python
+from examples.run_postgresql_pipeline import PipelineRequest, run_pipeline
+
+result = run_pipeline(PipelineRequest(
+    run_mode="bronze_only",
+    bronze_config_ids=("local_postgresql_watermark",),
+), enable_schema=True, enable_dq=False, enable_reconciliation=True,
+   enable_staging=True, staging_root="/home/developer/spark-data/_staging/source_to_bronze")
+print(result.to_json())
+```
+
+The notebook example uses the Docker volume. Replace the root for your environment.
+The CLI defaults to `bronze_only`. It prints JSON and exits unsuccessfully for a partial failure
+or deferred Bronze outcome. The notebook caller uses the returned Bronze group status to route
+success or failure. The optional CLI switches `--no-schema`, `--no-data-quality` and
+`--no-reconciliation` disable their respective modules.
 
 ## Launcher settings
 
@@ -60,6 +51,8 @@ selecting its success and failure branches.
 | `ENABLE_SCHEMA` | Load the policy, check it in preflight and validate the source DataFrame |
 | `ENABLE_DATA_QUALITY` | Resolve and evaluate configured data-quality rules |
 | `ENABLE_RECONCILIATION` | Resolve and evaluate configured reconciliation rules |
+| `ENABLE_STAGING` | Materialize a Delta batch before checks, default false |
+| `STAGING_ROOT` | Required when staging is enabled |
 | `VERBOSE` | Enable informational logging, default true |
 | `EFB_ENV_FILE` | Optional dotenv file path, default `.env` in the working directory when present |
 
@@ -69,12 +62,44 @@ JDBC and Delta JARs through `PYSPARK_SUBMIT_ARGS`. In Fabric, use the runtime an
 to supply dependencies. For other local deployments, configure `spark.master` and add any required
 JARs with `--jars` or Maven dependencies with `--packages` at Spark startup.
 
-The three switches default to true and are frozen into each selected table's execution spec.
+The schema, data quality and reconciliation switches default to true. Explicit notebook or CLI
+values override environment settings, including explicit false. Pass booleans or the strings
+`true` and `false` (case insensitive) for the four notebook switches. The frozen execution
+spec stores the three checks and the effective staging root. A null root disables staging.
+Turning off all checks still publishes Bronze and commits incremental progress.
 Disabled modules skip metadata reads, evaluator resolution and execution. Older configurations
 with no feature settings enable all three. When migrating a launcher that disabled either
 schema check, set `ENABLE_SCHEMA=false` to disable the module.
 Schema and DQ produce no result when disabled. Publication still needs a count for the manifest.
 Disabled reconciliation records a non-blocking `SKIPPED` result with zero rules.
+
+### Optional Delta staging
+
+```bash
+python -m examples.run_postgresql_pipeline --execution-group-id local_postgresql \
+  --staging --staging-root /home/developer/spark-data/_staging/source_to_bronze
+```
+
+Use `--no-staging` to ignore the root and cache the source frame directly. Choose a root that
+Spark can read and write. The Docker example uses the mounted volume. Fabric can use
+`Files/_staging/source_to_bronze` with a default Lakehouse. For shared Azure storage use
+`abfss://container@account.dfs.core.windows.net/_staging/source_to_bronze` with deployment
+credentials. Verify access on the target platform. Absolute paths, `file:///` and `dbfs:/`
+paths are also accepted. Use letters, digits, underscores, dots and hyphens in path segments.
+Signed URLs, inline credentials, traversal and missing roots fail before source access.
+
+[stage_batch](../../src/enterprise_fabric_framework/producer/staging.py) writes one new Delta table
+at `<root>/<config_id>/<pipeline_run_id>/`. Unsafe ID segments become a tilde and a SHA-256 digest.
+It logs the path before writing, verifies the initial commit against the batch reference and
+opens the recorded version with `versionAsOf`. Downstream checks and publication use that frame.
+The capture write saves the path and version with the candidate. This version is independent
+of the Bronze publication version and source cursor.
+
+An existing path, write failure or unverified commit stops capture and publication. Check
+the logged path, Delta history and SQL evidence before retrying. A staging table can remain
+after failure. Deployment owns retention and cleanup. Preserve versions needed for recovery.
+Staging freezes the captured batch for downstream work. JDBC planning still requires the
+[table reader guarantees](#table-reader-guarantees).
 
 ### Fabric dotenv settings
 
@@ -84,49 +109,181 @@ can use it when moving the local stages into a Fabric Activity. Install the `loc
 
 ## Public runtime
 
-The [PostgreSQL launcher](../../examples/ingest_postgresql_to_bronze.py) shows the per-table
-workflow in order, including each Spark stage and the adjacent SQL write. It shares preflight
-and the Spark stage implementations with the managed group runner used by the Delta Sharing
-launcher. Preflight checks all readers, writers, and enabled policies before any source read or
-claim. A failing configuration is recorded as `FAILED`. Its peers are recorded as `DEFERRED`
-with `GROUP_PREFLIGHT_FAILED`.
+Read `ingest_postgresql()` in the [PostgreSQL example](../../examples/ingest_postgresql_to_bronze.py)
+for the group loop, then read `_ingest_table()` for the calls in execution order.
+Group preflight validates every table before any table starts. When it fails, the launcher records
+the failing configurations as `FAILED` and their peers as `DEFERRED`.
 
-`ProducerRuntime` exposes `validate_schema`, `evaluate_quality`, `prepare_publication`,
-`publish`, and `reconcile` as individual calls. `ProducerRuntime.run` composes those same stages
-for callers that execute them together.
+The example and [run_bronze_group](../../src/enterprise_fabric_framework/orchestration/bronze.py)
+call the same [Spark stage functions](../../src/enterprise_fabric_framework/producer/runtime.py).
+Preflight binds the reader, writer, enabled validators and evaluators to each prepared execution.
+Both paths record schema and quality evidence before checking blocking outcomes. A failed
+evidence write stops publication. After `publish_bronze`, they save the manifest before
+`reconcile` and persist its result before any incremental checkpoint commit.
+
+For a single preflighted table, call `run_bronze_table(manager, execution, components[config_id])`.
+The caller records the returned table result and collects it for group finalization. A duplicate
+start raises without replacing the original result. Callers migrating from `ProducerRuntime.run`
+can also invoke the individual stage functions directly with their bound components.
+
+### Following a run in the logs
+
+The PostgreSQL launcher enables INFO logging by default. Use `VERBOSE=false` for warnings
+and errors only. For the standalone group runner, configure the application's Python log handlers
+to accept INFO from `enterprise_fabric_framework`. Keep the same handlers when running in a notebook.
+
+Filter on `run` and `config`, then on `batch` after the plan is pinned. A dash means the ID is
+unavailable or the event applies to the group. Each stage records UTC time and elapsed milliseconds.
+A skipped operation includes its reason. The initial SQL check, configuration load and Spark binding
+precede run allocation. A source read can return a lazy Spark frame. Its elapsed time excludes work
+performed later by staging, validation or publication.
+
+For example, a blocking quality rule produces these events in order, with identity fields omitted.
+
+```text
+stage=EVALUATE_QUALITY status=BLOCKED outcome=FAILED evaluated_rows=12
+stage=RECORD_QUALITY_RESULT status=SUCCEEDED
+stage=EVALUATE_QUALITY status=FAILED code=QUALITY_CRITICAL_FAILURE
+stage=RECORD_TABLE_RESULT status=SUCCEEDED outcome=FAILED
+```
+
+`status` describes the logged operation. `outcome` describes its check, table or group result.
+If the evidence write itself fails, the error identifies the SQL write stage. Check the
+[control records](SOURCE_TO_BRONZE_CONTROL_PLANE.md#cursor-and-delivery-invariants) and Delta history
+before retrying an uncertain write. Counts and versions come from existing results. The logger
+runs no Spark actions. Give adapters stable uppercase error codes and keep credentials, tokens and
+business values out of IDs, codes and staging paths.
 
 ## Passing one table execution to pipeline activities
 
-When adapting the entry point, prepare once before the loop. Use `PreparedExecutionGroup.executions`
-to produce one item per table. The item carries the framework's `pipeline_run_id` and
-`source_to_bronze_config_id`. The pair identifies the prepared table execution, including its source
-table, Bronze target, schema and rules. An activity can receive the serialized `PreparedBronzeExecution`
-when it fits the parameter limits, or a deployment adapter can look up the saved `execution_spec_json`
-in `control.source_to_bronze_run` by that pair.
+The table below maps the visible example to an optional deployment split. Start with one
+per-table notebook or task that performs the whole table workflow. Split stages into separate
+tasks where the deployment needs independent scheduling, permissions, or inspection.
 
-- **Fabric** passes the two keys to each Notebook activity through Base parameters. Use
-  `@item().pipeline_run_id` and `@item().source_to_bronze_config_id` inside the ForEach.
-  [ForEach activity](https://learn.microsoft.com/en-us/fabric/data-factory/foreach-activity)
-  · [Notebook activity](https://learn.microsoft.com/en-us/fabric/data-factory/notebook-activity)
-- **Databricks** uses `{{input.pipeline_run_id}}` and `{{input.source_to_bronze_config_id}}`
-  in the nested task's parameters. A `Run Job` task can pass the two values to a per-table job
-  that contains the dependent stages. [For each task](https://docs.databricks.com/aws/en/jobs/tasks/for-each)
-  · [Task parameters](https://docs.databricks.com/aws/en/jobs/task-parameters)
+| Boundary | Calls in the example | Handoff in a split deployment |
+|---|---|---|
+| Prepare and preflight once | `load_configurations`, `prepare_execution`, `preflight_bronze_group` | Pass one item per prepared table into the loop after the entire group passes. If preflight fails, record the group and table outcomes and skip the loop. |
+| Start and capture | `mark_bronze_run_running`, `fetch_source_checkpoint` when required, `plan_read`, `pin_read_plan`, `read_batch`, `stage_batch`, `record_captured_batch` | Materialize the captured Spark frame in run-scoped staging Delta. Record the candidate position after staging succeeds. Pass the `batch_ref`, staging relation, and Delta version. |
+| Schema and quality | `validate_schema`, `record_schema_result`, `evaluate_quality`, `record_quality_result`, `prepare_publication` | Read the fixed staging version. Stop on blocking checks. Pass the publication counts and the relation/version of the approved frame. Stage a new frame if quality changes it. |
+| Publish | `publish_bronze`, `record_bronze_manifest_result` | Append to Bronze and save the manifest under the same `batch_ref`. |
+| Reconcile | `reconcile`, `record_reconciliation_result` | Load the saved manifest. Persist the outcome against the same batch and block commit if it fails. |
+| Commit and finalize | `commit_checkpoint` when required, `record_bronze_run_result`, `record_execution_group_result` | Use the original run and batch identity to commit progress. Record terminal table results on success or failure. Finalize the group after table outcomes are collected. |
 
-In a split workflow, use the following activity boundaries after group preflight.
+Each item carries `pipeline_run_id` and `source_to_bronze_config_id`. An activity can receive a
+bounded serialized `PreparedBronzeExecution`, or the deployment adapter can reconstruct it from
+the saved `execution_spec_json` and those two keys. Each task that needs Spark binds its local
+reader and Spark components from that frozen spec and its deployment connections. Use a durable staging
+relation and its version to hand off Spark data across sessions. The example optionally stages the input
+in one session. The deployment adapter supplies evidence lookups, any additional output staging, failure routing,
+and platform task definitions for a split workflow.
 
-| Activity | Inputs and outputs |
-|---|---|
-| Start, plan and capture | Read the committed checkpoint when needed, pin the read plan, and materialize one Spark batch into a run-scoped staging Delta relation. Record the candidate position. Pass the two execution keys, `batch_ref`, and the staging table reference and version. |
-| Validate schema and evaluate quality | Read the fixed staging version and persist each enabled check's evidence. If quality produces a different frame, stage that frame and pass its reference, version and counts to publication. |
-| Publish | Append the checked Spark data and persist the manifest with its `batch_ref`. |
-| Reconcile | Load the manifest by execution key and record reconciliation with the same `batch_ref`. |
-| Commit and finalize | Commit incremental progress after publication and reconciliation succeed. Persist the table outcome, then aggregate the group after all table outcomes are recorded. |
+### Fabric
 
-The PostgreSQL example runs these stages in one Spark session and caches the batch there.
-Separate Spark activities pass Delta references and bounded evidence across activity boundaries.
+Use a pipeline-level prepare/preflight activity before a `ForEach`. Pass each execution key to
+the Notebook activity with Base parameters `@item().pipeline_run_id` and
+`@item().source_to_bronze_config_id`. Match those names in the notebook's parameter cell.
+For a split workflow, put the per-table activities inside the iteration and wire their success
+and failure dependencies. Finalize table results on both paths and collect them outside the loop.
+[Fabric ForEach](https://learn.microsoft.com/en-us/fabric/data-factory/foreach-activity) ·
+[Fabric Notebook activity](https://learn.microsoft.com/en-us/fabric/data-factory/notebook-activity)
+
+### Databricks
+
+In a Lakeflow Job, let the prepare/preflight task publish the prepared items as a task value.
+Point the `For each` task's inputs at that value. Bind `{{input.pipeline_run_id}}` and
+`{{input.source_to_bronze_config_id}}` in the nested task. For a multi-task table workflow,
+use a nested `Run Job` task to pass the same keys as job parameters to a per-table job.
+Configure group finalization to collect the terminal table results, including failed iterations.
+[Databricks For each](https://docs.databricks.com/aws/en/jobs/tasks/for-each) ·
+[Databricks Run Job](https://docs.databricks.com/aws/en/jobs/tasks/run-job)
+
+### Concurrency and reruns
+
+Route scheduled and manual writes for the same configuration through one parent with a maximum
+of one active run. The parent waits for its table activities or tasks to finish. Use the
+[control-plane retry contract](SOURCE_TO_BRONZE_CONTROL_PLANE.md#cursor-and-delivery-invariants)
+when configuring retry behavior. Before retrying a publish step with an uncertain outcome,
+check the manifest and available Delta history for the batch.
 
 ## Managed batch readers
+
+Managed configurations accept only the two modes below. Reapply the local development seeds
+to update existing fixture modes and options. Update custom metadata explicitly. A configuration
+ID ending in `_watermark` is a stable identifier, independent of its managed mode.
+
+```text
+Source-to-Bronze (batch only)
+├── Read mode              FULL | INCREMENTAL
+├── Cursor policy          reader_options.cursor_policy
+│   └── TIMESTAMP | NUMERIC | COMPOSITE | TOKEN | LSN | VERSION
+├── Read plan              reader-defined JSON for one finite batch
+└── Committed position     managed by the control plane
+    ├── cursor_schema_ref
+    └── cursor_payload
+```
+
+| Managed mode | Configuration | Start and completion |
+|---|---|---|
+| `FULL` | Omit `cursor_policy`. Reader-specific snapshot options are allowed. | Pin a finite snapshot plan. Skip checkpoint lookup, return no candidate and skip commit. |
+| `INCREMENTAL` | Require one supported `cursor_policy` in `reader_options_json`. | Start from the committed position or an explicit first-run rule. Return a candidate even for an empty batch. |
+
+A reader supports only the combinations it can implement. Reject unsupported combinations and
+missing required options in group preflight before source I/O. Keep policy names in reader
+configuration. The orchestration layer uses the validated checkpoint requirement and never
+switches on provider, column type or token format. A new policy needs no global policy class,
+resolver or per-policy SQL columns.
+
+### Batch reader templates
+
+Pick the row matching the source guarantee.
+For an existing binding, configure a new table by changing the source, target, policy options
+and table-specific checks. For a new protocol, implement only its physical read and position
+semantics behind the [reader interface](#reader-interface). Keep credentials in the binding.
+
+| Template | First run and pinned plan | Candidate after a complete read | Reuse and limits |
+|---|---|---|---|
+| `FULL` | Select the whole relation or a finite snapshot. Pin the source version when available. | None | Reuse the configured JDBC or Delta Sharing snapshot read. |
+| `TIMESTAMP` | Start at `initial_value` in UTC. Use the interval below, with optional lookback. | Exclusive upper time, including an empty interval | JDBC or Delta Sharing timestamp selection. Late commits require a source-specific overlap or recovery strategy. |
+| `NUMERIC` | Use an exclusive initial or committed ID. Pin a visible maximum ID and read `(after, max_id]`. | Last fully covered ID. Keep the previous or initial ID when empty. | Append-only records with unique, ordered IDs and visibility guarantees. Updates to older IDs are missed. |
+| `COMPOSITE` | Use an exclusive initial or committed tuple. Pin an upper tuple and read in lexicographic order with a unique tie-breaker. | Greatest tuple actually covered, or the previous or initial tuple when empty | Use a consistent source view for selection and progress. For limited batches advance only through the last selected key. |
+| `TOKEN` | Start with the provider's initial request or a committed sync token. Pin the request scope and finite completion rule. | Provider-issued durable resume position, possibly known only on the final page | Delta tokens and change-feed continuation tokens use this template when the provider supports cross-run resume. |
+| `LSN` | Start at the retained minimum or the successor of the committed LSN. Pin capture identity and inclusive maximum. | Fully covered maximum LSN, unchanged when caught up | Use the SQL Server CDC reader. Fail on retention gaps, changed capture identity or regression. |
+| `VERSION` | Start at the configured first version or committed version plus one. Pin the latest readable version. | Last fully covered version, unchanged when caught up | Requires a source that exposes changes by version. Pinning a snapshot version alone does not provide a change feed. |
+
+Start with this PostgreSQL metadata fragment. The manager projects `reader_options_json`
+as `reader_options` in the frozen spec. Supply the normal configuration ID, enabled policies and
+connection binding through the existing deployment setup.
+
+```json
+{
+  "source_reader": "local_postgres_jdbc",
+  "source_ref": "public.customer_soft_delete",
+  "read_mode": "INCREMENTAL",
+  "reader_options": {
+    "cursor_policy": "TIMESTAMP",
+    "cursor_column": "updated_at",
+    "initial_value": "2000-01-01T00:00:00Z",
+    "lookback_seconds": 0
+  },
+  "bronze_target": "bronze_local_postgresql_watermark",
+  "bronze_writer": "delta_event_log@1"
+}
+```
+
+For other datasets, select a matching reader and use the corresponding options below.
+The numeric examples assume positive IDs. Choose an initial bound that precedes the first
+wanted key. The token and version examples require deployment-supplied callbacks.
+
+| Mode or policy | Example `reader_options_json` |
+|---|---|
+| `FULL` | `{}` |
+| `NUMERIC` | `{"cursor_policy":"NUMERIC","cursor_column":"order_id","initial_value":0}` |
+| `COMPOSITE` | `{"cursor_policy":"COMPOSITE","cursor_columns":["updated_at","order_id"],"initial_value":["2000-01-01T00:00:00Z",0]}` |
+| `TOKEN` | `{"cursor_policy":"TOKEN","page_size":1000,"max_pages":100}` |
+| `LSN` | `{"cursor_policy":"LSN"}` with the capture instance in `source_ref` |
+| `VERSION` | `{"cursor_policy":"VERSION","first_version":0}` |
+
+### Reader interface
 
 `validate_config(config, schema_policy=...)` validates the reader's mode and settings without
 source I/O. It returns whether the mode requires a checkpoint. A registered reader implements
@@ -141,29 +298,79 @@ last committed position. Snapshot readers return no position. Each plan and posi
 is limited to 16 KiB of canonical UTF-8 JSON. Only bounded metadata crosses into the control
 plane. Readers keep credentials in their deployment bindings.
 
-For JDBC and Delta Sharing `WATERMARK`, set `watermark_column`, `initial_watermark_utc`
-and optionally `lookback_seconds` in `reader_options_json`. The default lookback is zero. For example:
+JDBC and Delta Sharing call `read_full` or `read_watermark` directly for snapshots and timestamp
+intervals. A physical override may return a Spark frame or a `SourceReadResult` carrying a native
+count. A new managed reader can supply `CapturedBatch.source_row_count` directly. With quality
+disabled a known count, including zero, avoids the publication count action. Once capture is
+registered, the terminal result retains the latest available selected count even if a later
+stage fails. A null count means unknown.
 
-```json
-{"watermark_column":"updated_at","initial_watermark_utc":"2026-01-01T00:00:00Z","lookback_seconds":300}
-```
+1. `validate_config` checks policy options and the declared schema when enabled. Validate cursor
+   keys even when optional business schema checks are off, using the actual source schema at read time.
+2. `plan_read` validates the cursor format, source identity where required, and position bounds.
+   Pin the known selection before reading business rows. A token plan can fix the starting point
+   and stopping rule without knowing the final token. A pinned request alone cannot freeze mutable data.
+3. `read_batch` executes that plan once for a finite batch. Return a Spark DataFrame and a
+   `CursorPosition(schema_ref=..., payload=...)` for incremental reads. Keep paging state local.
+   A page limit is a safety stop. If the run cannot finish and the provider supplies no durable
+   resume point covering the completed pages, fail without advancing. On an empty first batch
+   require a valid initial or provider-issued position. Fail explicitly on token expiry.
+4. The caller records the candidate and follows the [commit rules](SOURCE_TO_BRONZE_CONTROL_PLANE.md#cursor-and-delivery-invariants).
+   A reader never commits progress itself. Keep sensitive tokens out of plans, SQL and logs by
+   storing a protected reference that the deployment can resolve.
 
-The reader computes a half-open interval in UTC.
+For `TIMESTAMP`, use the same interval on the first and subsequent runs.
 
 ```text
-lower = max(initial_watermark, committed_watermark - lookback)
-upper = fixed table invocation start time
+previous = committed_time if present else initial_value
+lower = max(initial_value, previous - lookback_seconds)
+upper = fixed table invocation start time in UTC
 lower <= source_timestamp < upper
 ```
 
-The first run uses the initial watermark. Delta Sharing pins the provider's table version for
-snapshot and watermark reads. JDBC uses the deployment's source isolation guarantees.
+### Table reader guarantees
 
-The SQL Server CDC reader uses a committed LSN and checks the capture instance identity. It
-starts at the retained minimum on the first run and after the committed LSN thereafter. The
-pinned maximum is inclusive. A caught-up reader returns an empty batch. It reports retention
-gaps, capture instance changes, and position regression as source failures. Change rows include
-both update images and physical deletes.
+JDBC and Delta Sharing require a Spark timestamp column for `TIMESTAMP`. The default lookback
+is zero. Delta Sharing pins the provider version for snapshots and timestamp reads.
+SQL Server CDC includes both update images and physical deletes.
+
+For JDBC `NUMERIC` and `COMPOSITE`, use non-null, unique, monotonically visible keys.
+IDs must be signed integral values up to 64 bits. Composite keys require a Spark timestamp
+and a UTC Spark session. Optional `batch_size` pins the upper key among the first N eligible
+rows. Spark compares the complete key, so equal timestamps can span batches.
+
+JDBC planning and reading issue separate queries. Pinning an upper key does not freeze rows.
+Use a stable source view that retains the selected range through materialization. A deleted
+upper row or a late commit behind that key can otherwise be missed. A mutable source without
+these guarantees needs a source-specific snapshot or change feed.
+
+### Binding feed adapters
+
+Supply the callbacks in deployment code and pass `resolver.resolve` to `run_bronze_group`.
+Missing callbacks fail group preflight. The [feed tests](../../tests/producer/readers/test_feed_reader.py)
+exercise these contracts with simulated sources.
+
+```python
+from enterprise_fabric_framework.producer.readers import SourceReaderResolver, TokenReader, VersionReader
+
+resolver = SourceReaderResolver({
+    "orders_api": lambda: TokenReader(fetch_page=api.fetch_page),
+    "orders_history": lambda: VersionReader(bounds=history.bounds, read_changes=history.read_changes),
+})
+```
+
+- `fetch_page(source, start_ref, page_token, page_size)` returns a Spark frame, the next page
+  token and a durable sync reference. Start with a null page token. Return a null page token
+  and nonempty protected reference on the final page. Raise `SourceReaderError("TOKEN_EXPIRED")`
+  on expiry. Reaching `max_pages` while another page remains fails the batch.
+- `bounds(source)` returns the earliest retained and latest readable versions.
+  `read_changes(source, first, last)` reads both endpoints inclusively and returns a typed
+  empty Spark frame when caught up (`first == last + 1`). Fail on internal gaps or source reset.
+
+### Standalone source tools
+
+The managed mode change applies to pipeline metadata. Standalone methods such as `read("CDC", ...)`
+are development tools and do not define additional managed modes.
 
 Readers expose `read(mode, **args)`. The `supported_capture_modes` mapping associates lowercase
 mode names with methods, for example `{"full": "read_full", "watermark": "read_watermark"}`.
@@ -205,9 +412,7 @@ peek at the slot without acknowledging changes. This method is used by the
 `SparkSchemaValidator` supports `STRICT` and `ADDITIVE_NULLABLE`. Reader names are deployment keys,
 and multiple configurations can share a reader.
 
-The launcher selects the default capture policy by `read_mode`. For a source-specific full
-read, register a reader subclass under its deployment name and configure `FULL`.
-`DeltaSharingReader.read_full(table_name, version=...)` receives the pinned provider version.
+Register custom readers by deployment name. Each reader defines the modes and options it accepts.
 
 ## Lifecycle
 
@@ -222,6 +427,3 @@ A pre-publication failure can be followed by a fresh selected run. For a failure
 possible append, inspect the Delta history for the run/config metadata and the SQL manifest
 before retrying. A repeated physical append can add duplicates. The entry point supports
 fresh runs; resuming an arbitrary stage of a terminal run requires a separate recovery contract.
-
-Bronze remains independently consumable through the
-[Bronze-to-Silver lifecycle](BRONZE_TO_SILVER_LIFE_CYCLE.md).

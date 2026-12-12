@@ -1,85 +1,63 @@
-from __future__ import annotations
+"""Small test bindings for the public Bronze paths. Frames stand in for Spark, never business rows."""
 
-from types import SimpleNamespace
+from hashlib import sha256
+from unittest.mock import Mock
 
-from enterprise_fabric_framework.producer_api import (
-    PreparedBronzeExecution,
-    ProducerExecutionSpec,
-    SourceBoundary,
+from enterprise_fabric_framework.control_plane import BronzeControlPlaneManager, LocalDevSqlBronzeControlPlaneManager
+from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.sql_statements import (
+    COMMON_SQL_STATEMENTS_DIRECTORY,
 )
-from enterprise_fabric_framework.quality import FrozenQualityRule
-from enterprise_fabric_framework.reconciliation import FrozenReconciliationRule
-from enterprise_fabric_framework.schema import (
-    FrozenSchemaColumn,
-    FrozenSchemaPolicy,
-    SchemaMode,
+from enterprise_fabric_framework.producer.contracts import (
+    BronzeFeatures, PinnedReadPlan, PreparedBronzeExecution, PreparedExecutionGroup, ProducerExecutionSpec,
 )
 
+NO_CHECKS = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
 
-def execution_template(*, read_mode: str = "FULL"):
-    watermark = read_mode == "WATERMARK"
-    return SimpleNamespace(
-        pipeline_run_id="pipeline-42",
-        source_to_bronze_config_id="producer-101",
-        contract_version=1,
-        source_reader="partner_share",
-        bronze_writer_ref="delta_event_log@1",
-        source_ref="share.crm.customer",
-        bronze_relation_ref="bronze.crm_customer_v1",
-        read_mode=read_mode,
-        capture_method_ref="watermark@1" if watermark else "full@1",
-        watermark_column="modified_at" if watermark else None,
-        boundary=SourceBoundary(
-            source_version=17,
-            source_boundary_ref="delta-sharing://share.crm.customer#17",
-            lower_bound="2026-09-01T00:00:00Z" if watermark else None,
-            upper_bound="2026-09-02T00:00:00Z" if watermark else None,
-        ),
-        schema_policy=FrozenSchemaPolicy(
-            schema_ref="schema.crm_customer@1",
-            mode=SchemaMode.STRICT,
-            columns=(FrozenSchemaColumn(name="customer_id", data_type="bigint", nullable=False),),
-        ),
-        quality_rules=(
-            FrozenQualityRule(
-                rule_id="customer-id-not-null",
-                capability_ref="not_null@1",
-                rule_order=1,
-                column_names=("customer_id",),
-            ),
-        ),
-        reconciliation_rules=(
-            FrozenReconciliationRule(
-                rule_id="source-target-count",
-                capability_ref="row_count_balance@1",
-                rule_order=1,
-            ),
-        ),
-        cursor=SimpleNamespace(
-            cursor_schema_ref="cursor.source_version@1",
-            cursor_payload={"source_version": 16},
-            row_version=3,
-        ),
-        lease_resource_keys=("cursor:producer-101",) if watermark else (),
+
+def execution(config_id="orders", *, incremental=False, **overrides):
+    spec = dict(
+        source_reader="crm_jdbc", source_ref=f"dbo.{config_id}", bronze_target=f"bronze.{config_id}",
+        bronze_writer="delta_event_log@1", features=NO_CHECKS,
+        read_mode="INCREMENTAL" if incremental else "FULL",
+        reader_options={"cursor_policy": "TIMESTAMP", "cursor_column": "modified_at",
+                        "initial_value": "2020-01-01T00:00:00Z"} if incremental else {},
     )
-
-
-def prepared_execution(plan) -> PreparedBronzeExecution:
     return PreparedBronzeExecution(
-        pipeline_run_id=plan.pipeline_run_id,
-        source_to_bronze_config_id=plan.source_to_bronze_config_id,
-        execution_spec=ProducerExecutionSpec(
-            source_reader=plan.source_reader,
-            bronze_writer_ref=plan.bronze_writer_ref,
-            source_ref=plan.source_ref,
-            bronze_relation_ref=plan.bronze_relation_ref,
-            read_mode=plan.read_mode,
-            capture_method_ref=plan.capture_method_ref,
-            watermark_column=plan.watermark_column,
-            boundary=plan.boundary,
-            schema_policy=plan.schema_policy,
-            quality_rules=plan.quality_rules,
-            reconciliation_rules=plan.reconciliation_rules,
-            lease_resource_keys=plan.lease_resource_keys,
-        ),
+        pipeline_run_id="pipeline-42", source_to_bronze_config_id=config_id,
+        execution_spec=ProducerExecutionSpec.model_validate(spec | overrides),
     )
+
+
+def group(*tables):
+    return PreparedExecutionGroup(pipeline_run_id="pipeline-42", executions=tables)
+
+
+def manager_for(prepared):
+    manager = Mock(spec=BronzeControlPlaneManager)
+    manager.health_check.return_value = True
+    manager.load_configurations.return_value = {
+        item.source_to_bronze_config_id: item.execution_spec for item in prepared.executions
+    }
+    manager.prepare_execution.return_value = prepared
+    manager.fetch_source_checkpoint.return_value = None
+
+    def pin(*, plan, pipeline_run_id, source_to_bronze_config_id, **_):
+        digest = sha256(f"{pipeline_run_id}/{source_to_bronze_config_id}".encode()).hexdigest()
+        return PinnedReadPlan(batch_ref=f"batch://{digest}", plan=plan)
+
+    manager.pin_read_plan.side_effect = pin
+    manager.build_commit_metadata.return_value = "fixture-marker"
+    return manager
+
+
+def sql_manager():
+    return LocalDevSqlBronzeControlPlaneManager(
+        "Server=localhost", sql_statements_directory=COMMON_SQL_STATEMENTS_DIRECTORY,
+    )
+
+
+def spark_frame(count=3):
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = count
+    return frame

@@ -8,7 +8,7 @@ from urllib.parse import quote
 from .api_client import ApiClient
 from .connection_health import ConnectionHealth, ConnectionHealthStatus
 from .reader import DataFrame, validate_watermark_parameters
-from .timestamp_table_reader import TimestampTableReader
+from .timestamp_table_reader import TimestampTableReader, filter_interval
 
 
 class DeltaSharingReader(TimestampTableReader):
@@ -33,7 +33,7 @@ class DeltaSharingReader(TimestampTableReader):
         self._profile_path = profile_path
         self._health_check_resource = _optional_resource(health_check_resource)
 
-    def read_full(self, table_name: str, *, version: int) -> DataFrame:
+    def read_full(self, table_name: str, *, version: int | None) -> DataFrame:
         """Read a complete snapshot at the pinned version; subclasses can specialize this read."""
         self._validate_read_full(table_name, version=version)
         if version is None:
@@ -42,7 +42,7 @@ class DeltaSharingReader(TimestampTableReader):
 
     def read_watermark(
         self, table_name: str, *, watermark_column: str,
-        lower_bound: object, upper_bound: object, version: int,
+        lower_bound: object, upper_bound: object, version: int | None,
     ) -> DataFrame:
         """Read a half-open interval in the pinned table version."""
         self._validate_read_watermark(
@@ -52,9 +52,7 @@ class DeltaSharingReader(TimestampTableReader):
         if version is None or lower_bound is None:
             raise ValueError("Delta Sharing WATERMARK requires pinned bounds and source version")
         dataframe = self._read_table(table_name, version=version)
-        return dataframe.where(
-            (dataframe[watermark_column] >= lower_bound) & (dataframe[watermark_column] < upper_bound)
-        )
+        return filter_interval(dataframe, watermark_column, lower_bound, upper_bound)
 
     def _validate_read_full(self, table_name: str, *, version: int | None) -> None:
         _validate_table_name(table_name)

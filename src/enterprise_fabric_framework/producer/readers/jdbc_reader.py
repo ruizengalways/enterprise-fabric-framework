@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 import re
 from typing import Any
 
+from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
+from enterprise_fabric_framework.schema import FrozenSchemaPolicy
+
+from . import jdbc_keyset
 from .connection_health import ConnectionHealth, ConnectionHealthStatus
-from .reader import DataFrame, validate_watermark_parameters
-from .timestamp_table_reader import TimestampTableReader
+from .reader import CapturedBatch, DataFrame, ReadCapabilities, validate_watermark_parameters
+from .timestamp_table_reader import TimestampTableReader, filter_interval
 
 
 _JDBC_TABLE_REF = re.compile(
@@ -18,7 +23,7 @@ _RESERVED_OPTIONS = frozenset({"dbtable", "password", "query", "url", "user"})
 
 
 class JdbcReader(TimestampTableReader):
-    """Read JDBC snapshots or bounded watermark ranges through Spark."""
+    """Read JDBC snapshots and bounded timestamp or key ranges through Spark."""
 
     def __init__(
         self,
@@ -59,6 +64,27 @@ class JdbcReader(TimestampTableReader):
         self._connection_options["user"] = username
         self._connection_options["password"] = password
 
+    def validate_config(
+        self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
+    ) -> ReadCapabilities:
+        if jdbc_keyset.handles(config):
+            _validate_table_ref(config.source_ref)
+            jdbc_keyset.validate_options(config, schema_policy)
+            return ReadCapabilities(requires_checkpoint=True)
+        return super().validate_config(config, schema_policy=schema_policy)
+
+    def plan_read(
+        self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,
+    ) -> ReadPlan:
+        if jdbc_keyset.handles(config):
+            return jdbc_keyset.plan_range(config, position, self.snapshot)
+        return super().plan_read(config, position=position, started_at=started_at)
+
+    def read_batch(self, config: SourceReadConfig, *, plan: ReadPlan) -> CapturedBatch:
+        if jdbc_keyset.handles(config):
+            return jdbc_keyset.read_range(config, plan, self.snapshot)
+        return super().read_batch(config, plan=plan)
+
     def read_full(self, table_name: str, *, version: int | None = None) -> DataFrame:
         self._validate_read_full(table_name, version=version)
         return self.snapshot(table_name)
@@ -74,9 +100,7 @@ class JdbcReader(TimestampTableReader):
         if lower_bound is None:
             raise ValueError("WATERMARK requires pinned bounds")
         dataframe = self.snapshot(table_name)
-        return dataframe.where(
-            (dataframe[watermark_column] >= lower_bound) & (dataframe[watermark_column] < upper_bound)
-        )
+        return filter_interval(dataframe, watermark_column, lower_bound, upper_bound)
 
     def _validate_read_full(self, table_name: str, *, version: int | None = None) -> None:
         _validate_table_ref(table_name)

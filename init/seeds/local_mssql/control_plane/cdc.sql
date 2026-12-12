@@ -8,24 +8,35 @@ IF NOT EXISTS (
     INSERT metadata.execution_group (execution_group_id, execution_group_name)
     VALUES (N'local_mssql_cdc', N'Local MSSQL customer changes');
 
-INSERT metadata.source_to_bronze_config (
+-- Reapplying the fixture also updates managed mode and options on an existing development volume.
+MERGE metadata.source_to_bronze_config WITH (HOLDLOCK) AS target
+USING (
+    SELECT v.config_id, v.config_name, N'local_mssql_cdc',
+           v.reader_name, v.source_ref, v.read_mode, v.target, N'delta_event_log@1',
+           CASE WHEN v.reader_name = N'sql_server_cdc' THEN N'{"cursor_policy":"LSN"}'
+               ELSE N'{"cursor_policy":"TIMESTAMP","cursor_column":"updated_at","initial_value":"2000-01-01T00:00:00Z","lookback_seconds":0}'
+           END
+    FROM (VALUES
+        (N'local_mssql_customer_cdc', N'Local MSSQL customer CDC', N'sql_server_cdc', N'dbo_customer',
+         N'bronze_local_mssql_customer_cdc', N'INCREMENTAL'),
+        (N'local_mssql_customer_watermark', N'Local MSSQL customer watermark', N'local_mssql_cdc_jdbc',
+         N'dbo.customer_soft_delete',
+         N'bronze_local_mssql_customer_watermark', N'INCREMENTAL')
+    ) v(config_id, config_name, reader_name, source_ref, target, read_mode)
+) AS seed (
     source_to_bronze_config_id, source_to_bronze_config_name, execution_group_id,
     source_reader, source_ref, read_mode, bronze_target, bronze_writer, reader_options_json
 )
-SELECT v.config_id, v.config_name, N'local_mssql_cdc',
-       v.reader_name, v.source_ref, v.read_mode, v.target, N'delta_event_log@1',
-       CASE WHEN v.read_mode = N'WATERMARK'
-           THEN N'{"watermark_column":"updated_at","initial_watermark_utc":"2000-01-01T00:00:00Z","lookback_seconds":0}'
-           ELSE N'{}' END
-FROM (VALUES
-    (N'local_mssql_customer_cdc', N'Local MSSQL customer CDC', N'sql_server_cdc', N'dbo_customer',
-     N'bronze_local_mssql_customer_cdc', N'CDC'),
-    (N'local_mssql_customer_watermark', N'Local MSSQL customer watermark', N'local_mssql_cdc_jdbc',
-     N'dbo.customer_soft_delete',
-     N'bronze_local_mssql_customer_watermark', N'WATERMARK')
-) v(config_id, config_name, reader_name, source_ref, target, read_mode)
-WHERE NOT EXISTS (
-    SELECT 1 FROM metadata.source_to_bronze_config c WHERE c.source_to_bronze_config_id = v.config_id
+ON target.source_to_bronze_config_id = seed.source_to_bronze_config_id
+WHEN MATCHED AND (target.read_mode <> seed.read_mode OR target.reader_options_json <> seed.reader_options_json)
+    THEN UPDATE SET read_mode = seed.read_mode, reader_options_json = seed.reader_options_json,
+                    updated_at = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (
+    source_to_bronze_config_id, source_to_bronze_config_name, execution_group_id,
+    source_reader, source_ref, read_mode, bronze_target, bronze_writer, reader_options_json
+) VALUES (
+    seed.source_to_bronze_config_id, seed.source_to_bronze_config_name, seed.execution_group_id,
+    seed.source_reader, seed.source_ref, seed.read_mode, seed.bronze_target, seed.bronze_writer, seed.reader_options_json
 );
 
 INSERT metadata.source_to_bronze_schema_policy (

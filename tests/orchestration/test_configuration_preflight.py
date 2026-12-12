@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -9,26 +8,25 @@ import pytest
 from examples import ingest_postgresql_to_bronze as launcher
 from enterprise_fabric_framework.orchestration import bronze as runner
 from enterprise_fabric_framework.control_plane import (
-    BronzeControlPlaneManager,
     BronzeRunAlreadyClaimedError,
     LocalDevSqlBronzeControlPlaneManager,
     build_source_to_bronze_control_manager,
 )
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.sql_statements import (
     COMMON_SQL_STATEMENTS_DIRECTORY,
-    load_sql_statements,
 )
 from enterprise_fabric_framework.producer.contracts import (
     BronzeFeatures,
     BronzeRunStatus,
+    Checkpoint,
+    CursorPosition,
     ExecutionGroupStatus,
     OrchestrationContext,
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     ProducerExecutionSpec,
-    PinnedReadPlan,
 )
-from enterprise_fabric_framework.producer.readers import CapturedBatch, JdbcReader
+from enterprise_fabric_framework.producer.readers import JdbcReader
 from enterprise_fabric_framework.schema import SchemaValidationResult
 
 
@@ -50,22 +48,20 @@ def configuration_row():
     }
 
 
-def test_metadata_loading_defers_mode_validation_to_the_configured_reader(configuration_row):
+@pytest.mark.parametrize("mode", ["WATERMARK", "CDC", "keyset", "FUL"])
+def test_metadata_loading_rejects_retired_or_invalid_modes(configuration_row, mode):
     manager = build_source_to_bronze_control_manager(
         "DEV_LOCAL_SQL",
         "Server=localhost",
         sql_statements_directory=COMMON_SQL_STATEMENTS_DIRECTORY,
     )
-    rows = [
-        configuration_row,
-        dict(configuration_row, source_to_bronze_config_id="address", read_mode="FUL"),
-        dict(configuration_row, source_to_bronze_config_id="orders", read_mode="WATERMAKR"),
-    ]
-
+    rows = [configuration_row, dict(configuration_row, source_to_bronze_config_id="orders", read_mode=mode)]
     features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
-    with patch.object(manager._sql, "read_consistently", side_effect=lambda load: load(Mock(return_value=rows))):
-        loaded = manager.load_configurations("daily", features=features)
-    assert [spec.read_mode for spec in loaded.values()] == ["FULL", "FUL", "WATERMAKR"]
+    with (
+        patch.object(manager._sql, "read_consistently", side_effect=lambda load: load(Mock(return_value=rows))),
+        pytest.raises(ValueError, match="orders"),
+    ):
+        manager.load_configurations("daily", features=features)
 
 
 def test_preparation_rejects_empty_configurations_before_connecting():
@@ -183,41 +179,6 @@ def test_pipeline_run_orchestration_columns_are_installed_by_control_script():
     assert "fabric_operation_id" not in table
 
 
-@pytest.fixture
-def postgres_launcher(monkeypatch):
-    environment = {
-        "CONTROL_PLANE_CONNECTION_STRING": "Server=localhost",
-        "SQL_STATEMENTS_DIRECTORY": str(COMMON_SQL_STATEMENTS_DIRECTORY),
-        "EXECUTION_GROUP_ID": "daily",
-        "LOCAL_POSTGRES_JDBC_PASSWORD": "fixture",
-    }
-    monkeypatch.setattr(launcher, "os", SimpleNamespace(environ=environment))
-    monkeypatch.setattr(launcher, "load_environment", Mock())
-    manager = Mock(spec=BronzeControlPlaneManager)
-    manager.health_check.return_value = True
-    manager.fetch_source_checkpoint.return_value = None
-    manager.build_commit_metadata.return_value = "{}"
-    manager.pin_read_plan.side_effect = lambda *, plan, **_: PinnedReadPlan(
-        batch_ref="batch://" + "a" * 64, plan=plan,
-    )
-    monkeypatch.setattr(launcher, "build_source_to_bronze_control_manager", Mock(return_value=manager))
-    manager._sql = Mock()
-    manager._statements = load_sql_statements(COMMON_SQL_STATEMENTS_DIRECTORY)
-
-    spark = Mock()
-    builder = Mock()
-    for method in (builder.appName, builder.master, builder.config):
-        method.return_value = builder
-    builder.getOrCreate.return_value = spark
-    pyspark = ModuleType("pyspark")
-    spark_sql = ModuleType("pyspark.sql")
-    spark_sql.SparkSession = SimpleNamespace(builder=builder)
-    pyspark.sql = spark_sql
-    monkeypatch.setitem(sys.modules, "pyspark", pyspark)
-    monkeypatch.setitem(sys.modules, "pyspark.sql", spark_sql)
-    return manager, manager._sql, spark
-
-
 def postgres_execution(config_id, **overrides):
     spec = {
         "source_reader": "local_postgres_jdbc",
@@ -231,10 +192,11 @@ def postgres_execution(config_id, **overrides):
             "columns": [{"name": "modified_at", "data_type": "timestamp", "nullable": False}],
         },
     }
-    if "watermark_column" in overrides:
+    if "cursor_column" in overrides:
         overrides["reader_options"] = {
-            "watermark_column": overrides.pop("watermark_column"),
-            "initial_watermark_utc": overrides.pop("watermark_initial_value"),
+            "cursor_policy": "TIMESTAMP",
+            "cursor_column": overrides.pop("cursor_column"),
+            "initial_value": overrides.pop("initial_value"),
         }
     return PreparedBronzeExecution(
         pipeline_run_id="run-1",
@@ -284,7 +246,7 @@ def test_postgres_entrypoint_uses_the_configured_sql_backend(postgres_launcher, 
     monkeypatch.setitem(launcher.os.environ, "SOURCE_TO_BRONZE_CONFIG_IDS", '["orders"]')
     monkeypatch.setitem(launcher.os.environ, "VERBOSE", "off")
     monkeypatch.setitem(launcher.os.environ, "SPARK_JARS_PACKAGES", "example:legacy:1")
-    configure_group(manager, postgres_execution("orders", read_mode="CDC"))
+    configure_group(manager, postgres_execution("orders", read_mode="INCREMENTAL"))
 
     launcher.main()
 
@@ -307,18 +269,24 @@ def test_postgres_entrypoint_uses_the_configured_sql_backend(postgres_launcher, 
 @pytest.mark.parametrize(
     ("invalid_config", "error_code", "detail"),
     [
-        ({"read_mode": "CDC"}, "READER_CAPTURE_MODE_UNSUPPORTED", "CDC"),
+        ({"read_mode": "INCREMENTAL"}, "INVALID_SOURCE_PARAMETERS", "missing cursor policy"),
+        ({"read_mode": "FULL", "reader_options": {"cursor_policy": "TIMESTAMP"}},
+         "INVALID_SOURCE_PARAMETERS", "full with cursor"),
+        ({"read_mode": "INCREMENTAL", "reader_options": {"cursor_policy": "LSN"}},
+         "INVALID_SOURCE_PARAMETERS", "unsupported JDBC policy"),
+        ({"read_mode": "INCREMENTAL", "reader_options": {"cursor_policy": "COMPOSITE"}},
+         "INVALID_SOURCE_PARAMETERS", "missing composite keys"),
         ({"source_ref": "public.invalid table"}, "INVALID_SOURCE_PARAMETERS", "dotted identifier"),
         ({"bronze_target": "bronze.invalid table"}, "INVALID_BRONZE_TARGET", "relation"),
         ({"source_reader": "unknown"}, "UNKNOWN_SOURCE_READER", "unknown"),
         (
             {
-                "read_mode": "WATERMARK",
-                "watermark_column": "modifed_at",
-                "watermark_initial_value": "2025-01-01T00:00:00Z",
+                "read_mode": "INCREMENTAL",
+                "cursor_column": "modifed_at",
+                "initial_value": "2025-01-01T00:00:00Z",
             },
             "INVALID_SOURCE_PARAMETERS",
-            "watermark_column 'modifed_at'",
+            "cursor_column 'modifed_at'",
         ),
     ],
 )
@@ -336,7 +304,7 @@ def test_group_preflight_blocks_all_claims_when_second_table_is_misconfigured(
     assert deferred.error.code == "GROUP_PREFLIGHT_FAILED"
     assert failed.status is BronzeRunStatus.FAILED
     assert failed.error.code == error_code
-    assert f"config=orders stage=PREFLIGHT code={error_code}" in caplog.text
+    assert f"config=orders batch=- stage=PREFLIGHT status=FAILED code={error_code}" in caplog.text
     assert "source_reader_names" not in manager.prepare_execution.call_args.kwargs
     launcher.build_source_to_bronze_control_manager.assert_called_once_with(
         "DEV_LOCAL_SQL", "Server=localhost",
@@ -350,7 +318,7 @@ def test_group_preflight_blocks_all_claims_when_second_table_is_misconfigured(
     sql.execute.assert_not_called()
 
 
-@pytest.mark.parametrize(("mode", "switch_value"), [("FULL", "false"), ("WATERMARK", " FaLsE ")])
+@pytest.mark.parametrize(("mode", "switch_value"), [("FULL", "false"), ("INCREMENTAL", " FaLsE ")])
 def test_postgres_entrypoint_skips_configured_checks_with_environment_switches(
     postgres_launcher, monkeypatch, mode, switch_value,
 ):
@@ -362,9 +330,9 @@ def test_postgres_entrypoint_skips_configured_checks_with_environment_switches(
         monkeypatch.setitem(launcher.os.environ, name, switch_value)
 
     watermark = {
-        "watermark_column": "updated_at",
-        "watermark_initial_value": "2025-01-01T00:00:00Z",
-    } if mode == "WATERMARK" else {}
+        "cursor_column": "updated_at",
+        "initial_value": "2025-01-01T00:00:00Z",
+    } if mode == "INCREMENTAL" else {}
     execution = postgres_execution(
         "orders", read_mode=mode, **watermark,
         features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
@@ -374,7 +342,7 @@ def test_postgres_entrypoint_skips_configured_checks_with_environment_switches(
     dataframe = Mock()
     dataframe.persist.return_value = dataframe
     dataframe.count.return_value = 3
-    reader_method = "read_watermark" if mode == "WATERMARK" else "read_full"
+    reader_method = "read_watermark" if mode == "INCREMENTAL" else "read_full"
 
     with (
         patch.object(JdbcReader, reader_method, return_value=dataframe),
@@ -401,10 +369,10 @@ def test_postgres_entrypoint_skips_configured_checks_with_environment_switches(
 
     manager.record_bronze_manifest_result.assert_called_once_with(execution, result.manifest)
     started = call.mark_bronze_run_running(
-        pipeline_run_id="run-1", source_to_bronze_config_id="orders", requires_checkpoint=mode == "WATERMARK",
+        pipeline_run_id="run-1", source_to_bronze_config_id="orders", requires_checkpoint=mode == "INCREMENTAL",
     )
     assert started in manager.mock_calls
-    if mode == "WATERMARK":
+    if mode == "INCREMENTAL":
         fetch = call.fetch_source_checkpoint(source_to_bronze_config_id="orders")
         assert manager.mock_calls.index(started) < manager.mock_calls.index(fetch)
         manager.commit_checkpoint.assert_called_once_with(
@@ -426,8 +394,8 @@ def test_watermark_records_checks_and_preserves_publication_on_checkpoint_failur
 
     manager, _, _ = postgres_launcher
     execution = postgres_execution(
-        "orders", read_mode="WATERMARK", watermark_column="modified_at",
-        watermark_initial_value="2025-01-01T00:00:00Z",
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
     )
     configure_group(manager, execution)
     if failure == "advance":
@@ -448,7 +416,7 @@ def test_watermark_records_checks_and_preserves_publication_on_checkpoint_failur
             evaluated_rows=3, accepted_rows=3,
         ),
     )
-    monkeypatch.setattr("enterprise_fabric_framework.producer.runtime.NotNullDataQualityEvaluator", lambda _: evaluator)
+    monkeypatch.setattr(runner.DefaultQualityEvaluatorResolver, "resolve", lambda self, rules: evaluator)
     writer = Mock()
     writer_resolver = Mock()
     writer_resolver.resolve.return_value = writer
@@ -490,8 +458,8 @@ def test_postgres_entrypoint_does_not_persist_a_duplicate_claim(postgres_launche
 def test_postgres_entrypoint_records_checkpoint_fetch_failure_before_source_read(postgres_launcher):
     manager, _, _ = postgres_launcher
     execution = postgres_execution(
-        "orders", read_mode="WATERMARK", watermark_column="modified_at",
-        watermark_initial_value="2025-01-01T00:00:00Z",
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
     )
     configure_group(manager, execution)
     manager.fetch_source_checkpoint.side_effect = RuntimeError("checkpoint unavailable")
@@ -512,8 +480,8 @@ def test_load_freezes_only_enabled_modules_for_watermark(configuration_row):
     )
     core = {name: value for name, value in configuration_row.items()
             if not name.startswith(("schema_", "quality_", "reconciliation_"))}
-    core.update(read_mode="WATERMARK", reader_options_json=json.dumps({
-        "watermark_column": "updated_at", "initial_watermark_utc": "2026-01-01T00:00:00Z",
+    core.update(read_mode="INCREMENTAL", reader_options_json=json.dumps({
+        "cursor_policy": "TIMESTAMP", "cursor_column": "updated_at", "initial_value": "2026-01-01T00:00:00Z",
     }))
     rule = {"rule_id": "key", "capability_ref": "not_null@1", "column_names": ["id"], "rule_order": 1}
     features = BronzeFeatures(schema_enabled=False, reconciliation=False)
@@ -533,9 +501,9 @@ def test_load_freezes_only_enabled_modules_for_watermark(configuration_row):
     assert frozen.quality_rules[0].rule_id == "key"
     saved = json.loads(spec.to_json())
     assert saved["features"] == {
-        "schema_enabled": False, "data_quality": True, "reconciliation": False,
+        "schema_enabled": False, "data_quality": True, "reconciliation": False, "staging_root": None,
     }
-    assert saved["reader_options"]["watermark_column"] == "updated_at"
+    assert saved["reader_options"]["cursor_column"] == "updated_at"
 
 
 def test_missing_enabled_schema_fails_whole_group_before_claim(postgres_launcher):
@@ -553,8 +521,8 @@ def test_watermark_with_only_dq_consumes_checked_frame_and_reuses_counts(postgre
     manager, _, _ = postgres_launcher
     features = BronzeFeatures(schema_enabled=False, reconciliation=False)
     execution = postgres_execution(
-        "orders", features=features, schema_policy=None, read_mode="WATERMARK",
-        watermark_column="updated_at", watermark_initial_value="2026-01-01T00:00:00Z",
+        "orders", features=features, schema_policy=None, read_mode="INCREMENTAL",
+        cursor_column="updated_at", initial_value="2026-01-01T00:00:00Z",
         quality_rules=[dict(rule_id="key", capability_ref="not_null@1", rule_order=0, column_names=["id"])],
     )
     configure_group(manager, execution)
@@ -584,45 +552,19 @@ def test_watermark_with_only_dq_consumes_checked_frame_and_reuses_counts(postgre
     manager.commit_checkpoint.assert_called_once()
 
 
-def test_public_producer_runtime_skips_disabled_modules():
-    from enterprise_fabric_framework.producer.runtime import ProducerRuntime
-
-    execution = postgres_execution(
-        "orders", schema_policy=None,
-        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
-    )
-    frame = Mock()
-    frame.persist.return_value = frame
-    frame.count.return_value = 7
-    schema, dq, recon, writer = Mock(), Mock(), Mock(), Mock()
-    runtime = ProducerRuntime(
-        execution_spec=execution.execution_spec,
-        schema_validator=schema, quality_evaluator=dq, reconciliation_evaluator=recon, writer=writer,
-    )
-    result = runtime.run(execution, batch=CapturedBatch(frame), batch_ref="batch://" + "a" * 64)
-    assert result.status == "SUCCEEDED"
-    assert result.schema_validation is result.quality is None
-    assert result.reconciliation.status == "SKIPPED"
-    assert result.manifest.published_rows == 7
-    assert writer.write.call_args.args[0].dataframe is frame
-    schema.validate.assert_not_called()
-    dq.evaluate.assert_not_called()
-    recon.evaluate.assert_not_called()
-
-
 def test_postgres_records_manifest_before_reconciliation_and_keeps_it_on_failure(postgres_launcher):
     manager, _, _ = postgres_launcher
     features = BronzeFeatures(schema_enabled=False, data_quality=False)
     execution = postgres_execution(
-        "orders", features=features, schema_policy=None, read_mode="WATERMARK",
-        watermark_column="modified_at", watermark_initial_value="2025-01-01T00:00:00Z",
+        "orders", features=features, schema_policy=None, read_mode="INCREMENTAL",
+        cursor_column="modified_at", initial_value="2025-01-01T00:00:00Z",
     )
     configure_group(manager, execution)
     frame = Mock()
     frame.persist.return_value = frame
     frame.count.return_value = 3
 
-    def reconcile(_runtime, _execution, manifest):
+    def reconcile(_execution, manifest, evaluator):
         manager.record_bronze_manifest_result.assert_called_once_with(execution, manifest)
         manager.commit_checkpoint.assert_not_called()
         raise RuntimeError("reconciliation unavailable")
@@ -630,7 +572,7 @@ def test_postgres_records_manifest_before_reconciliation_and_keeps_it_on_failure
     with (
         patch.object(JdbcReader, "read_watermark", return_value=frame),
         patch.object(runner.DefaultBronzeWriterResolver, "resolve"),
-        patch.object(runner.ProducerRuntime, "reconcile", autospec=True, side_effect=reconcile),
+        patch.object(launcher, "reconcile", autospec=True, side_effect=reconcile),
     ):
         result, = launcher.ingest_postgresql(
             execution_group_id=None, source_to_bronze_config_ids=["orders"], features=features,
@@ -643,3 +585,80 @@ def test_postgres_records_manifest_before_reconciliation_and_keeps_it_on_failure
     manager.record_reconciliation_result.assert_not_called()
     manager.commit_checkpoint.assert_not_called()
     manager.record_bronze_run_result.assert_called_once_with(result)
+
+
+@pytest.mark.parametrize("bad_payload", [
+    {"source": "public.other"}, {"columns": ["order_id", "modified_at"]},
+    {"key": ["2026-01-01", 1]}, {"key": ["2026-01-01T00:00:00Z", True]},
+])
+def test_incompatible_composite_checkpoint_stops_before_source_io(postgres_launcher, bad_payload):
+    manager, _, _ = postgres_launcher
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+    options = {"cursor_policy": "COMPOSITE", "cursor_columns": ["modified_at", "order_id"],
+               "initial_value": ["2000-01-01T00:00:00Z", 0]}
+    configure_group(manager, postgres_execution(
+        "orders", features=features, schema_policy=None, read_mode="INCREMENTAL", reader_options=options,
+    ))
+    manager.fetch_source_checkpoint.return_value = Checkpoint(
+        row_version=3, position=CursorPosition(schema_ref="cursor.composite@1", payload={
+            "source": "public.orders", "columns": options["cursor_columns"],
+            "key": ["2026-01-01T00:00:00Z", 1], **bad_payload,
+        }),
+    )
+    with patch.object(JdbcReader, "snapshot") as snapshot:
+        result, = launcher.ingest_postgresql(
+            execution_group_id=None, source_to_bronze_config_ids=["orders"], features=features,
+        ).run_results
+    assert result.error.stage == "PLAN_READ"
+    snapshot.assert_not_called()
+    manager.pin_read_plan.assert_not_called()
+    manager.commit_checkpoint.assert_not_called()
+
+
+def test_timestamp_requires_a_timestamp_even_with_schema_disabled(postgres_launcher):
+    manager, _, _ = postgres_launcher
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+    configure_group(manager, postgres_execution(
+        "orders", features=features, schema_policy=None, read_mode="INCREMENTAL",
+        cursor_column="modified_at", initial_value="2000-01-01T00:00:00Z",
+    ))
+    field = Mock()
+    field.dataType.typeName.return_value = "string"
+    with patch.object(JdbcReader, "snapshot", return_value=Mock(schema={"modified_at": field})):
+        result, = launcher.ingest_postgresql(
+            execution_group_id=None, source_to_bronze_config_ids=["orders"], features=features,
+        ).run_results
+    assert result.error.stage == "READ_SOURCE"
+    field.dataType.typeName.assert_called_once()
+    manager.record_captured_batch.assert_not_called()
+    manager.commit_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["health", "configuration"])
+def test_sql_failure_stops_before_spark_and_run_allocation(postgres_launcher, failure):
+    manager, _, _ = postgres_launcher
+    if failure == "health":
+        manager.health_check.return_value = False
+    else:
+        manager.load_configurations.side_effect = RuntimeError("configuration load failed")
+    with pytest.raises(RuntimeError, match="health check|configuration load"):
+        launcher.main()
+    sys.modules["pyspark.sql"].SparkSession.builder.appName.assert_not_called()
+    manager.prepare_execution.assert_not_called()
+
+
+@pytest.mark.parametrize("schema", [True, False])
+@pytest.mark.parametrize("dq", [True, False])
+@pytest.mark.parametrize("recon", [True, False])
+def test_sql_reads_only_enabled_policy_tables(configuration_row, schema, dq, recon):
+    manager = build_source_to_bronze_control_manager(
+        "DEV_LOCAL_SQL", "Server=localhost", sql_statements_directory=COMMON_SQL_STATEMENTS_DIRECTORY,
+    )
+    features = BronzeFeatures(schema_enabled=schema, data_quality=dq, reconciliation=recon)
+    read = Mock(return_value=[configuration_row])
+    with patch.object(manager._sql, "read_consistently", side_effect=lambda load: load(read)):
+        manager.load_configurations("daily", features=features)
+    sql = " ".join(query.args[0] for query in read.call_args_list)
+    assert ("metadata.source_to_bronze_schema_policy" in sql) == schema
+    assert ("metadata.source_to_bronze_dq_rule" in sql) == dq
+    assert ("metadata.source_to_bronze_reconciliation_rule" in sql) == recon

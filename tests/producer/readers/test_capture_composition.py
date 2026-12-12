@@ -26,8 +26,8 @@ def test_timestamp_readers_pin_and_read_the_same_interval(monkeypatch, sharing):
     )
     config = SourceReadConfig(
         source_ref="share.crm.customer" if sharing else "crm.customer",
-        read_mode="WATERMARK", reader_options={
-            "watermark_column": "modified_at", "initial_watermark_utc": "2026-12-12T09:00:00Z",
+        read_mode="INCREMENTAL", reader_options={
+            "cursor_policy": "TIMESTAMP", "cursor_column": "modified_at", "initial_value": "2026-12-12T09:00:00Z",
             "lookback_seconds": 300,
         },
     )
@@ -63,8 +63,8 @@ def test_delta_reader_refuses_an_invalid_provider_version(monkeypatch, version):
 
 def test_first_timestamp_read_and_lookback_clamp():
     reader = JdbcReader(_SparkSession(_DataFrame()), url="jdbc:test", username="user", password="secret")
-    config = SourceReadConfig(source_ref="crm.customer", read_mode="WATERMARK", reader_options={
-        "watermark_column": "modified_at", "initial_watermark_utc": "2026-12-12T09:00:00Z",
+    config = SourceReadConfig(source_ref="crm.customer", read_mode="INCREMENTAL", reader_options={
+        "cursor_policy": "TIMESTAMP", "cursor_column": "modified_at", "initial_value": "2026-12-12T09:00:00Z",
         "lookback_seconds": 300,
     })
     committed = CursorPosition(

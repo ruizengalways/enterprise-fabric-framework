@@ -2,7 +2,7 @@
 
 Every check instantiates a reader and calls its `health()` against the configured source.
 [`run.py`](run.py) runs the checks implemented in [`probe.py`](probe.py). The
-[framework test suite](../../../docs/architecture/TESTING.md) covers ingestion behavior.
+[Bronze verification guide](../../../docs/operations/FABRIC_UAT.md) covers ingestion behavior.
 
 ## Run from the repository root
 

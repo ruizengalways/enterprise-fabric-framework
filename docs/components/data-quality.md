@@ -4,8 +4,8 @@
 
 Data-quality evaluators assess one Spark DataFrame before a layer publishes or mutates its target.
 They return only Spark DataFrames and bounded evidence; they never collect business rows to Python
-or make a publication decision themselves. The same evaluator contract applies to
-Source-to-Bronze and Bronze-to-Silver work.
+or make a publication decision themselves. Source-to-Bronze uses this contract today; it can
+also serve future Silver processing.
 
 ## Contracts
 

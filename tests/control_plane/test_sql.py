@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 import pytest
 
-from enterprise_fabric_framework.control_plane import ControlPlaneManager
-from enterprise_fabric_framework.control_plane.sql import SqlCommand, SqlExecutor
+from enterprise_fabric_framework.control_plane import SqlCommand, SqlExecutor
 
 
 class _Cursor:
@@ -65,24 +62,8 @@ class _Connection:
         self.closed = True
 
 
-class _Executor(SqlExecutor):
-    def fetch_one(self, statement: str, parameters: Mapping[str, object]):
-        return self._fetch_one(statement, parameters)
-
-    def execute(self, statement: str, parameters: Mapping[str, object]) -> int:
-        return self._execute(statement, parameters)
-
-
-def _manager(connection: _Connection) -> _Executor:
-    return _Executor(lambda: connection)
-
-
-def test_control_plane_evidence_recorders_are_optional() -> None:
-    manager = ControlPlaneManager()
-
-    manager.record_schema_result(None)
-    manager.record_quality_result(None)
-    manager.record_reconciliation_result(None)
+def _manager(connection: _Connection) -> SqlExecutor:
+    return SqlExecutor(lambda: connection)
 
 
 def test_control_plane_binds_repeated_named_parameters_and_maps_rows() -> None:
@@ -134,7 +115,7 @@ def test_control_plane_rejects_missing_parameters_before_connecting() -> None:
         connected = True
         return _Connection(_Cursor())
 
-    manager = _Executor(connect)
+    manager = SqlExecutor(connect)
 
     with pytest.raises(KeyError, match="missing"):
         manager.fetch_one("SELECT :missing", {})
@@ -165,16 +146,11 @@ def test_custom_sql_preserves_colons_in_literals_identifiers_and_comments() -> N
     assert cursor.executed == (statement.replace(":value", "?"), (7, 7))
 
 
-def test_subclass_can_adapt_parameter_binding_for_another_driver() -> None:
-    class FormatExecutor(_Executor):
-        def _bind_parameters(self, statement, parameters):
-            sql, values = super()._bind_parameters(statement, parameters)
-            return sql.replace("?", "%s"), values
-
+def test_format_parameter_binding_for_another_driver() -> None:
     cursor = _Cursor()
     connection = _Connection(cursor)
 
-    FormatExecutor(lambda: connection).execute(
+    SqlExecutor(lambda: connection, paramstyle="format").execute(
         "UPDATE ops.run SET status = :status", {"status": "OK"}
     )
 
@@ -203,7 +179,7 @@ def test_sql_executor_write_list_commits_all_commands_together() -> None:
     connection = _Connection(cursor)
     executor = _manager(connection)
 
-    affected = executor._execute_write_list(
+    affected = executor.execute_batch(
         (
             SqlCommand("INSERT INTO ops.first (value) VALUES (:value)", {"value": 1}),
             SqlCommand("INSERT INTO ops.second (value) VALUES (:value)", {"value": 2}),
@@ -227,7 +203,7 @@ def test_sql_executor_write_list_rolls_back_and_closes_after_partial_failure() -
     executor = _manager(connection)
 
     with pytest.raises(RuntimeError, match="statement failed"):
-        executor._execute_write_list(
+        executor.execute_batch(
             (
                 SqlCommand("INSERT INTO ops.first (value) VALUES (:value)", {"value": 1}),
                 SqlCommand("INSERT INTO ops.second (value) VALUES (:value)", {"value": 2}),

@@ -41,6 +41,7 @@ class _Column:
 
 class _DataFrame:
     def __init__(self) -> None:
+        self.schema = {"modified_at": SimpleNamespace(dataType=SimpleNamespace(typeName=lambda: "timestamp"))}
         self.predicate: _Predicate | None = None
 
     def __getitem__(self, column_name: str) -> _Column:
@@ -110,11 +111,12 @@ class SourceReaderTests(unittest.TestCase):
     def test_managed_preflight_rejects_a_mode_outside_reader_capabilities(self) -> None:
         spec = ProducerExecutionSpec(
             source_reader="bike_delta_sharing", source_ref="share.schema.bike_trips",
-            bronze_target="bronze.bike_trips", bronze_writer="delta_event_log@1", read_mode="CDC",
+            bronze_target="bronze.bike_trips", bronze_writer="delta_event_log@1", read_mode="INCREMENTAL",
+            reader_options={"cursor_policy": "LSN"},
         )
         spark = _SparkSession(_DataFrame())
         reader = DeltaSharingReader(spark, profile_path="profile.json")
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaises(ValueError):
             reader.validate_config(spec.source_config, schema_policy=None)
         self.assertIsNone(spark.read.format_name)
 

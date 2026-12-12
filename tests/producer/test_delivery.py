@@ -13,7 +13,7 @@ from enterprise_fabric_framework.quality import (
 )
 from enterprise_fabric_framework.reconciliation import FrozenReconciliationRule
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
-from enterprise_fabric_framework.producer_api import (
+from enterprise_fabric_framework.producer.contracts import (
     BronzeRunError,
     BronzeRunStatus,
     PreparedBronzeExecution,
@@ -21,12 +21,11 @@ from enterprise_fabric_framework.producer_api import (
     ProducerExecutionSpec,
     ProducerRunResult,
 )
-from tests.helpers import execution_template, prepared_execution
+from tests.helpers import execution as prepared_execution
 
 
 def test_table_execution_key_lives_on_prepared_context() -> None:
-    plan = execution_template()
-    execution = prepared_execution(plan)
+    execution = prepared_execution()
     spec = execution.execution_spec
 
     assert "pipeline_run_id" not in ProducerExecutionSpec.model_fields
@@ -35,15 +34,15 @@ def test_table_execution_key_lives_on_prepared_context() -> None:
     assert "contract_version" not in ProducerExecutionSpec.model_fields
     assert "worker_id" not in PreparedBronzeExecution.model_fields
     assert "delivery_id" not in ProducerExecutionSpec.model_fields
-    assert execution.pipeline_run_id == plan.pipeline_run_id
-    assert execution.source_to_bronze_config_id == plan.source_to_bronze_config_id
+    assert execution.pipeline_run_id == "pipeline-42"
+    assert execution.source_to_bronze_config_id == "orders"
     assert set(PreparedBronzeExecution.model_fields) >= {
         "pipeline_run_id",
         "source_to_bronze_config_id",
     }
     with pytest.raises(ValidationError):
         ProducerExecutionSpec.model_validate(
-            {**spec.model_dump(), "pipeline_run_id": plan.pipeline_run_id}
+            {**spec.model_dump(), "pipeline_run_id": "pipeline-42"}
         )
 
 
@@ -51,7 +50,6 @@ def test_producer_run_result_uses_the_canonical_versioned_contract() -> None:
     result = ProducerRunResult(
         pipeline_run_id="pipeline-42",
         source_to_bronze_config_id="producer-101",
-        worker_id="worker-1",
         status=BronzeRunStatus.FAILED,
         error=BronzeRunError(code="TEST_FAILURE", stage="TEST"),
     )
@@ -61,7 +59,7 @@ def test_producer_run_result_uses_the_canonical_versioned_contract() -> None:
 
 
 def test_prepared_group_rejects_duplicate_configurations_and_mixed_pipeline_ids() -> None:
-    execution = prepared_execution(execution_template())
+    execution = prepared_execution()
 
     with pytest.raises(ValidationError, match="unique within the execution group"):
         PreparedExecutionGroup(
@@ -96,8 +94,7 @@ def test_public_control_plane_has_no_separate_planning_service() -> None:
 
 
 def test_execution_spec_rejects_unsupported_bronze_quarantine_action() -> None:
-    plan = execution_template()
-    execution = prepared_execution(plan)
+    execution = prepared_execution()
     rules = (
         FrozenQualityRule(
             rule_id="quarantine-invalid-customer",

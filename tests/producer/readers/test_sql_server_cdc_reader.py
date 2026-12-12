@@ -33,7 +33,8 @@ def _positions(minimum: int, maximum: int, next_position: int, identity: str = "
 
 
 def _plan(reader, position=None, *, instance="dbo_customer"):
-    config = SourceReadConfig(source_ref=instance, read_mode="CDC")
+    config = SourceReadConfig(source_ref=instance, read_mode="INCREMENTAL", reader_options={"cursor_policy": "LSN"})
+    assert reader.validate_config(config, schema_policy=None).requires_checkpoint
     return reader.plan_read(config, position=position, started_at=datetime.now(UTC))
 
 
@@ -56,7 +57,7 @@ def test_cdc_prepares_and_reads_the_complete_interval_after_committed_lsn():
     assert first.payload["source_version"] is not None
     resumed = _plan(reader, _checkpoint(5, first.payload["source_version"]))
     assert (resumed.payload["lower_bound"], resumed.payload["upper_bound"]) == (_lsn(6), _lsn(9))
-    result = reader.read_batch(SourceReadConfig(source_ref="dbo_customer", read_mode="CDC"), plan=resumed)
+    result = reader.read_batch(SourceReadConfig(source_ref="dbo_customer", read_mode="INCREMENTAL", reader_options={"cursor_policy": "LSN"}), plan=resumed)
 
     assert result.dataframe is sentinel.change_rows
     assert result.next_position == _checkpoint(9, first.payload["source_version"])
@@ -92,7 +93,7 @@ def test_caught_up_cdc_uses_an_empty_query_with_the_capture_schema():
     first = _plan(reader, instance=instance)
     assert first.payload["source_version"] is not None
     empty = _plan(reader, _checkpoint(5, first.payload["source_version"]), instance=instance)
-    result = reader.read_batch(SourceReadConfig(source_ref=instance, read_mode="CDC"), plan=empty)
+    result = reader.read_batch(SourceReadConfig(source_ref=instance, read_mode="INCREMENTAL", reader_options={"cursor_policy": "LSN"}), plan=empty)
 
     assert result.dataframe is sentinel.empty_change_rows
     queries = [call.kwargs["query"] for call in jdbc_options.call_args_list]

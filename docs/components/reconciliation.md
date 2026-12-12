@@ -3,8 +3,8 @@
 ## Purpose
 
 Reconciliation verifies bounded evidence for one input-to-output delivery after the layer-owned
-Spark/Delta operation has calculated its aggregates. It applies to both Source-to-Bronze and
-Bronze-to-Silver: only the source of the input and output evidence changes.
+Spark/Delta operation has calculated its aggregates. The current workflow uses it for
+Source-to-Bronze.
 
 ## Contracts
 
@@ -28,8 +28,13 @@ The default resolver composes `RowCountReconciliationRule` inside
 
 `input rows = output rows + rejected rows`
 
-Missing required counts or an imbalance fail reconciliation. A producer or consumer must not mark
-its manifest successful when reconciliation fails.
+Missing required counts or an imbalance fail the rule. The default Bronze workflow compares the
+source and publication-input counts recorded in the manifest. It does not independently count
+rows in the Delta target.
+
+A `COMPLETE` Bronze manifest records a finished append. A blocking reconciliation failure
+keeps that manifest for recovery, marks the table execution `FAILED`, and prevents checkpoint
+commit. A warning can still permit checkpoint commit.
 
 Each rule declares `CRITICAL` or `WARNING` severity with a `FAIL` or `REPORT` action. `FAIL`
 requires `CRITICAL` severity and fails that table delivery. A `WARNING` plus `REPORT` preserves

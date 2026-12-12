@@ -1,4 +1,4 @@
-"""Prepare a Silver group from current control tables; no Silver data writes yet.
+"""Exercise the Silver preparation prototype. Silver processing is future work.
 
 Apply init/control_plane/004_silver_preparation.sql and register Silver configurations first.
 Select an execution group, explicit BRONZE_TO_SILVER_CONFIG_IDS or both.

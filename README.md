@@ -1,49 +1,19 @@
 # Enterprise Fabric Framework
 
-A Spark-first Microsoft Fabric framework for [batch data processing](docs/USAGE_MODEL.md#repository-scope).
-
-```text
-enterprise source -> Bronze -> Silver
-```
-
-The current production slice prepares fresh Delta Sharing, JDBC, or bounded SQL Server CDC runs from enabled
-metadata and writes append-only Bronze Delta tables. Each retry reuses its prepared context; a new
-Run receives a fresh pipeline identity and may append overlapping data. Business-data semantics run only in Spark/Delta; the project does not maintain
-an in-memory Python implementation or test oracle. Silver control-plane preparation supports optional upstream dependency checks; Silver data
-execution remains deferred. Gold models remain in domain repositories.
+A Spark-first framework for bounded Source-to-Bronze ingestion. The current workflow reads
+configured JDBC, Delta Sharing, or SQL Server CDC sources and appends to Bronze Delta.
+[Silver design and implementation](docs/architecture/BRONZE_TO_SILVER_LIFE_CYCLE.md) is future work.
 
 ## Start here
 
-- [Documentation index](docs/README.md)
-- [Expected usage model](docs/USAGE_MODEL.md)
-- [System architecture](docs/architecture/SYSTEM.md)
+1. Open the [PostgreSQL entry point](examples/ingest_postgresql_to_bronze.py) and read
+   `ingest_postgresql()` for the group flow, then `_ingest_table()` for the table stages.
+2. Run the PostgreSQL fixture using the local setup below.
+3. Use the [stage handoff guide](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#passing-one-table-execution-to-pipeline-activities)
+   to move the same calls into Fabric activities or Databricks tasks.
 
-Coding agents must also follow [AGENTS.md](AGENTS.md).
-
-## Repository areas
-
-```text
-docs/                       canonical architecture, decisions and runbooks
-src/enterprise_fabric_framework/
-  contracts/                shared JSON primitives and references
-  metadata/                 metadata ownership boundary
-  control_plane/            Bronze and Silver managers, SQL execution and authentication
-  orchestration/            table and group lifecycle, ports and lineage
-  producer/                 Source-to-Bronze boundaries, readers, writers and runtime
-  consumer/                 deferred Bronze-to-Silver models and execution scaffolding
-  quality/                  shared DQ rules, evidence and distributed evaluation
-  reconciliation/           shared reconciliation rules, evidence and evaluation
-  schema/                   shared schema policies, evidence, validation and hashing
-  utils/                    bounded deterministic utilities
-init/control_plane/         clean-install SQL schemas
-init/seeds/                 local dataset configuration and source fixtures
-scripts/dev/                local SQL Server Docker and Make support
-tests/                      bounded contract and orchestration verification
-```
-
-Detailed ownership and the target package tree are canonical in
-[SYSTEM.md](docs/architecture/SYSTEM.md). Test layout is canonical in
-[TESTING.md](docs/architecture/TESTING.md).
+The [documentation index](docs/README.md) lists the current contracts. Coding agents also
+follow [AGENTS.md](AGENTS.md).
 
 ## Local development with Docker Compose
 
@@ -67,7 +37,7 @@ For a Fabric deployment, see [Fabric dotenv settings](docs/architecture/SOURCE_T
 After starting a target, open a shell with `docker compose exec dev bash` or connect VS Code
 with **Dev Containers: Attach to Running Container** and open `/workspace`. After
 `make dev-local-postgres`, use **Ingest registered PostgreSQL tables to Bronze** in VS Code or run
-`python -m examples.ingest_postgresql_to_bronze` in the container to exercise both JDBC configurations.
+`python -m examples.run_postgresql_pipeline` in the container to exercise both JDBC configurations.
 
 | Command | Effect |
 |---|---|
@@ -94,10 +64,10 @@ Run `make control-db` to create `fabric_control` and install the `metadata` and 
 from [`init/control_plane`](init/control_plane). The Compose volume `sql-data` persists the database
 across stops and container recreation.
 
-`sql-init` runs as a one-shot service. Repeating `make control-db` reapplies the creation scripts
-and preserves existing rows. To wipe the local control database, run `make purge-control-db`,
-then `make control-db` to create it again. The purge deletes all tables and data in `fabric_control`.
-SQL Server can drop the database after active sessions using it are closed.
+`sql-init` runs as a one-shot service. Its creation scripts preserve existing tables and rows.
+For a changed development schema, use a fresh control database. To recreate a disposable
+`fabric_control`, first close active sessions and run `make purge-control-db`, then
+`make control-db`. The purge deletes all tables and data in that database.
 
 Connect from a local SQL client to `127.0.0.1,1433` with database `fabric_control`, user `sa`,
 and the local password in [`compose.yaml`](compose.yaml). Set `FABRIC_CONTROL_SQL_PORT` if port
@@ -111,8 +81,8 @@ changes. Public sources with live data need no content seed.
 
 | Dataset | Control plane | Content |
 |---|---|---|
-| `local_mssql` | [FULL and WATERMARK configurations](init/seeds/local_mssql/control_plane/source_to_bronze.sql) and [managed customer CDC and watermark configurations](init/seeds/local_mssql/control_plane/cdc.sql) | [Sample records](init/seeds/local_mssql/content/records.sql) and [customer CDC fixtures](init/seeds/local_mssql/content/cdc) |
-| `local_postgresql` | [FULL and WATERMARK configurations](init/seeds/local_postgresql/control_plane/source_to_bronze.sql) | [Customer fixtures and change simulation](init/seeds/local_postgresql/content) |
+| `local_mssql` | [FULL and INCREMENTAL (TIMESTAMP) configurations](init/seeds/local_mssql/control_plane/source_to_bronze.sql) and [customer LSN and TIMESTAMP configurations](init/seeds/local_mssql/control_plane/cdc.sql) | [Sample records](init/seeds/local_mssql/content/records.sql) and [customer CDC fixtures](init/seeds/local_mssql/content/cdc) |
+| `local_postgresql` | [FULL and INCREMENTAL (TIMESTAMP) configurations](init/seeds/local_postgresql/control_plane/source_to_bronze.sql) | [Customer fixtures and change simulation](init/seeds/local_postgresql/content) |
 
 ### Local MSSQL CDC
 

@@ -7,10 +7,14 @@ DECLARE @config_id nvarchar(128) = JSON_VALUE(@payload, '$.source_to_bronze_conf
 DECLARE @batch_ref nvarchar(72) = JSON_VALUE(@payload, '$.batch_ref');
 DECLARE @cursor_schema_ref nvarchar(128) = JSON_VALUE(@payload, '$.next_position.schema_ref');
 DECLARE @cursor_payload nvarchar(max) = JSON_QUERY(@payload, '$.next_position.payload');
+DECLARE @staging_path nvarchar(4000) = JSON_VALUE(@payload, '$.staging_path');
+DECLARE @staging_version bigint = JSON_VALUE(@payload, '$.staging_delta_version');
+DECLARE @staging_root nvarchar(4000);
 DECLARE @hash binary(32) = HASHBYTES('SHA2_256', CONVERT(varbinary(max), @payload));
 DECLARE @recorded_hash binary(32), @status nvarchar(32), @requires_checkpoint bit;
 
-SELECT @recorded_hash = captured_batch_hash, @status = status, @requires_checkpoint = requires_checkpoint
+SELECT @staging_root = JSON_VALUE(execution_spec_json, '$.features.staging_root'),
+       @recorded_hash = captured_batch_hash, @status = status, @requires_checkpoint = requires_checkpoint
 FROM control.source_to_bronze_run WITH (UPDLOCK, HOLDLOCK)
 WHERE pipeline_run_id = @run_id AND source_to_bronze_config_id = @config_id AND batch_ref = @batch_ref;
 
@@ -23,7 +27,13 @@ IF (@requires_checkpoint = 1 AND (
     OR (@requires_checkpoint = 0 AND JSON_QUERY(@payload, '$.next_position') IS NOT NULL)
     THROW 51007, 'Captured batch checkpoint does not match run capabilities.', 1;
 
+IF (@staging_root IS NULL AND (@staging_path IS NOT NULL OR @staging_version IS NOT NULL))
+    OR (@staging_root IS NOT NULL AND (
+        @staging_path IS NULL OR @staging_version IS NULL OR @staging_version < 0
+        OR LEN(@staging_path) > 2048 OR LEFT(@staging_path, LEN(@staging_root) + 1) <> @staging_root + N'/'))
+    THROW 51007, 'Staging evidence does not match the frozen configuration.', 1;
+
 UPDATE control.source_to_bronze_run
 SET captured_batch_hash = @hash, next_cursor_schema_ref = @cursor_schema_ref,
-    next_cursor_payload = @cursor_payload
+    next_cursor_payload = @cursor_payload, staging_path = @staging_path, staging_delta_version = @staging_version
 WHERE pipeline_run_id = @run_id AND source_to_bronze_config_id = @config_id;

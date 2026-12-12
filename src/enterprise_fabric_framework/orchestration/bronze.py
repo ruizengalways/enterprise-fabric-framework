@@ -21,14 +21,28 @@ from enterprise_fabric_framework.producer.contracts import (
 )
 from enterprise_fabric_framework.producer.readers import ReaderResolutionError, SourceReader
 from enterprise_fabric_framework.producer.readers.reader import SourceReaderError
-from enterprise_fabric_framework.producer.runtime import ProducerRuntime, ProducerRuntimeError
+from enterprise_fabric_framework.producer.stage_log import StageLog
+from enterprise_fabric_framework.producer.staging import stage_batch
+from enterprise_fabric_framework.producer.runtime import (
+    ProducerRuntimeError,
+    build_run_result,
+    cached_dataframe,
+    evaluate_quality,
+    prepare_publication,
+    publish_bronze,
+    reconcile,
+    validate_schema,
+)
 from enterprise_fabric_framework.producer.writers import (
+    BronzeWriter,
     DefaultBronzeWriterResolver,
     DeltaCommitEvidenceResolver,
 )
-from enterprise_fabric_framework.quality import DefaultQualityEvaluatorResolver
-from enterprise_fabric_framework.reconciliation import DefaultReconciliationEvaluatorResolver
-from enterprise_fabric_framework.schema import SparkSchemaValidator
+from enterprise_fabric_framework.quality import DataQualityEvaluator, DefaultQualityEvaluatorResolver
+from enterprise_fabric_framework.reconciliation import (
+    DefaultReconciliationEvaluatorResolver, ReconciliationEvaluator,
+)
+from enterprise_fabric_framework.schema import SchemaValidator, SparkSchemaValidator
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +51,16 @@ LOGGER = logging.getLogger(__name__)
 class BronzeTableComponents:
     reader: SourceReader
     requires_checkpoint: bool
-    runtime: ProducerRuntime
+    execution: PreparedBronzeExecution
+    writer: BronzeWriter
+    schema_validator: SchemaValidator | None
+    quality_evaluator: DataQualityEvaluator | None
+    reconciliation_evaluator: ReconciliationEvaluator | None
+    commit_evidence_resolver: DeltaCommitEvidenceResolver | None
+
+    def validate_execution(self, execution: PreparedBronzeExecution) -> None:
+        if self.execution != execution:
+            raise ValueError("components belong to a different execution or configuration")
 
 
 def preflight_bronze_group(
@@ -52,6 +75,8 @@ def preflight_bronze_group(
     for execution in group.executions:
         config_id = execution.source_to_bronze_config_id
         spec = execution.execution_spec
+        audit = StageLog(LOGGER, group.pipeline_run_id, config_id)
+        audit.start("PREFLIGHT")
         code = "INVALID_SOURCE_PARAMETERS"
         try:
             reader = resolve_reader(spec.source_reader)
@@ -59,25 +84,40 @@ def preflight_bronze_group(
                 spec.source_config,
                 schema_policy=spec.schema_policy if spec.features.schema_enabled else None,
             )
+            if capabilities.requires_checkpoint != (spec.read_mode == "INCREMENTAL"):
+                raise ValueError("reader checkpoint requirement disagrees with read_mode")
             code = "UNSUPPORTED_CAPABILITY"
             writer = DefaultBronzeWriterResolver().resolve(spec.bronze_writer)
             quality = (
                 DefaultQualityEvaluatorResolver().resolve(spec.quality_rules)
-                if spec.features.data_quality and spec.quality_rules else None
+                if spec.features.data_quality else None
             )
             reconciliation = (
                 DefaultReconciliationEvaluatorResolver().resolve(spec.reconciliation_rules)
                 if spec.features.reconciliation else None
             )
-            runtime = ProducerRuntime(
-                execution_spec=spec,
+            if spec.features.schema_enabled and spec.schema_policy is None:
+                raise ProducerRuntimeError("MISSING_SCHEMA_POLICY", "VALIDATE_CAPABILITIES", retryable=False)
+            try:
+                writer.validate_target(spec.bronze_target)
+            except ValueError as error:
+                raise ProducerRuntimeError(
+                    "INVALID_BRONZE_TARGET", "VALIDATE_CAPABILITIES", retryable=False,
+                ) from error
+            if (spec.features.data_quality and quality is None) or (
+                spec.features.reconciliation and reconciliation is None
+            ):
+                raise ProducerRuntimeError("MISSING_POLICY_EVALUATOR", "VALIDATE_CAPABILITIES", retryable=False)
+            components[config_id] = BronzeTableComponents(
+                execution=execution,
+                reader=reader,
+                requires_checkpoint=capabilities.requires_checkpoint,
                 writer=writer,
                 schema_validator=SparkSchemaValidator() if spec.features.schema_enabled else None,
                 quality_evaluator=quality,
                 reconciliation_evaluator=reconciliation,
                 commit_evidence_resolver=commit_evidence_resolver,
             )
-            components[config_id] = BronzeTableComponents(reader, capabilities.requires_checkpoint, runtime)
         except Exception as error:
             if isinstance(error, ProducerRuntimeError):
                 code = error.code
@@ -85,9 +125,11 @@ def preflight_bronze_group(
                 code = error.code
             elif isinstance(error, NotImplementedError):
                 code = "READER_CAPTURE_MODE_UNSUPPORTED"
-            LOGGER.error("config=%s stage=PREFLIGHT code=%s error_type=%s", config_id, code, type(error).__name__)
+            audit.fail(error, code)
             failed[config_id] = BronzeRunError(code=code, stage="VALIDATE_CAPABILITIES")
 
+        else:
+            audit.done()
     return components, failed
 
 
@@ -111,106 +153,193 @@ def run_bronze_group(
     commit_evidence_resolver: DeltaCommitEvidenceResolver | None = None,
 ) -> ExecutionGroupResult:
     """Preflight all tables, then execute them serially."""
+    group_log = StageLog(LOGGER, group.pipeline_run_id)
     components, failed = preflight_bronze_group(
         group, resolve_reader=resolve_reader, commit_evidence_resolver=commit_evidence_resolver,
     )
     results: list[ProducerRunResult] = []
     for execution in group.executions:
         config_id = execution.source_to_bronze_config_id
+        table_log = StageLog(LOGGER, execution.pipeline_run_id, config_id)
         if failed:
+            table_log.skip("CLAIM", "group_preflight_failed")
             result = preflight_blocked_result(execution, failed)
         else:
-            result = _run_table(manager, execution, components[config_id])
-        manager.record_bronze_run_result(result)
+            result = run_bronze_table(manager, execution, components[config_id])
+        if result.source_read:
+            table_log.batch_ref = result.source_read.batch_ref
+        with table_log.step("RECORD_TABLE_RESULT", outcome=result.status):
+            manager.record_bronze_run_result(result)
         results.append(result)
     outcome = ExecutionGroupResult(
         pipeline_run_id=group.pipeline_run_id,
         status=execution_group_status(results),
         run_results=tuple(results),
     )
-    manager.record_execution_group_result(outcome)
+    with group_log.step("RECORD_GROUP_RESULT", tables=len(results), outcome=outcome.status):
+        manager.record_execution_group_result(outcome)
     return outcome
 
 
-def _run_table(
+def run_bronze_table(
     manager: BronzeControlPlaneManager,
     execution: PreparedBronzeExecution,
     components: BronzeTableComponents,
 ) -> ProducerRunResult:
+    """Run one preflighted table. The caller persists the returned terminal result."""
+    components.validate_execution(execution)
     spec = execution.execution_spec
     run_id = execution.pipeline_run_id
     config_id = execution.source_to_bronze_config_id
     identity = {"pipeline_run_id": run_id, "source_to_bronze_config_id": config_id}
     started_at = datetime.now(UTC)
-    stage = "CLAIM"
-    result: ProducerRunResult | None = None
-    batch_ref: str | None = None
+    requires_checkpoint = components.requires_checkpoint
+    schema = quality = manifest = reconciliation = diagnostic = None
+    captured_batch_ref = selected_rows = None
+    log = StageLog(LOGGER, run_id, config_id)
     try:
-        manager.mark_bronze_run_running(**identity, requires_checkpoint=components.requires_checkpoint)
-        stage = "FETCH_CHECKPOINT"
-        checkpoint = (
-            manager.fetch_source_checkpoint(source_to_bronze_config_id=config_id)
-            if components.requires_checkpoint else None
-        )
-        stage = "PLAN_READ"
+        log.start("CLAIM")
+        manager.mark_bronze_run_running(**identity, requires_checkpoint=requires_checkpoint)
+        log.done()
+        checkpoint = None
+        if requires_checkpoint:
+            log.start("FETCH_CHECKPOINT")
+            checkpoint = manager.fetch_source_checkpoint(source_to_bronze_config_id=config_id)
+            log.done(checkpoint_version=checkpoint.row_version if checkpoint else 0)
+        else:
+            log.skip("FETCH_CHECKPOINT", "full_snapshot")
+
+        log.start("PLAN_READ")
         config = spec.source_config
         plan = components.reader.plan_read(
             config, position=checkpoint.position if checkpoint else None, started_at=started_at,
         )
-        stage = "PIN_READ_PLAN"
+        log.done()
+        log.start("PIN_READ_PLAN")
         version = checkpoint.row_version if checkpoint else 0
         pinned = manager.pin_read_plan(**identity, plan=plan, expected_row_version=version)
         batch_ref = pinned.batch_ref
-        LOGGER.info("run=%s config=%s batch=%s checkpoint_version=%s", run_id, config_id, batch_ref, version)
+        log.batch_ref = batch_ref
+        log.done(checkpoint_version=version)
 
-        stage = "READ_SOURCE"
+        log.start("READ_SOURCE")
         original_plan = pinned.plan.canonical_hash()
         batch = components.reader.read_batch(config, plan=pinned.plan)
         if pinned.plan.canonical_hash() != original_plan:
             raise ValueError("reader modified the pinned plan")
-        stage = "RECORD_CAPTURED_BATCH"
         if (batch.next_position is not None) != components.requires_checkpoint:
             raise ValueError("captured batch position does not match reader capabilities")
-        manager.record_captured_batch(**identity, batch_ref=batch_ref, next_position=batch.next_position)
-
-        stage = "PROCESS_BATCH"
-        result = components.runtime.run(
-            execution, batch=batch, batch_ref=batch_ref,
-            user_metadata=manager.build_commit_metadata(execution, batch_ref=batch_ref),
+        log.done(source_rows=batch.source_row_count)
+        log.stage = "STAGING"
+        frame, staging_path, staging_version = stage_batch(execution, batch_ref, batch.dataframe)
+        log.start("RECORD_CAPTURED_BATCH")
+        manager.record_captured_batch(
+            **identity, batch_ref=batch_ref, next_position=batch.next_position,
+            staging_path=staging_path, staging_delta_version=staging_version,
         )
-        stage = "RECORD_BATCH_RESULT"
-        if result.manifest is not None:
-            manager.record_bronze_manifest_result(execution, result.manifest)
-        if result.schema_validation is not None:
-            manager.record_schema_result(result.schema_validation)
-        if result.quality is not None:
-            manager.record_quality_result(result.quality)
-        if result.reconciliation is not None:
-            manager.record_reconciliation_result(result.reconciliation, batch_ref=batch_ref)
+        captured_batch_ref = batch_ref
+        selected_rows = batch.source_row_count
+        log.done(staging_delta_version=staging_version)
 
-        if components.requires_checkpoint and result.error is None:
-            stage = "COMMIT_CHECKPOINT"
+        log.start("PREPARE_BATCH")
+        with cached_dataframe(frame) as dataframe:
+            log.done()
+
+            # Validate schema and persist the result before acting on a blocking failure.
+            if spec.features.schema_enabled:
+                log.start("VALIDATE_SCHEMA")
+                schema = validate_schema(execution, dataframe, components.schema_validator)
+                if schema is None:
+                    raise RuntimeError("enabled schema validation returned no result")
+                log.checked(schema.status, blocked=not schema.passed)
+                log.start("RECORD_SCHEMA_RESULT")
+                manager.record_schema_result(schema)
+                log.done()
+                if not schema.passed:
+                    raise ProducerRuntimeError("SCHEMA_VALIDATION_FAILED", "VALIDATE_SCHEMA", retryable=False)
+            else:
+                log.skip("VALIDATE_SCHEMA", "enable_schema_false")
+
+            # Evaluate quality, persist diagnostics and determine which frame to publish.
+            evaluation = None
+            if spec.features.data_quality:
+                log.start("EVALUATE_QUALITY")
+                evaluation = evaluate_quality(execution, dataframe, components.quality_evaluator)
+                if evaluation is None:
+                    raise RuntimeError("enabled data quality returned no result")
+                quality = evaluation.result
+                log.checked(
+                    quality.overall_status, blocked=quality.has_critical_failure, evaluated_rows=quality.evaluated_rows,
+                )
+                if quality.evaluated_rows is not None:
+                    selected_rows = quality.evaluated_rows
+                log.start("RECORD_QUALITY_RESULT")
+                manager.record_quality_result(quality)
+                log.done()
+                if quality.has_critical_failure:
+                    raise ProducerRuntimeError("QUALITY_CRITICAL_FAILURE", "EVALUATE_QUALITY", retryable=False)
+                log.start("PREPARE_PUBLICATION")
+            else:
+                log.skip("EVALUATE_QUALITY", "enable_dq_false")
+                log.start("COUNT_SOURCE_ROWS" if selected_rows is None else "PREPARE_PUBLICATION")
+            publication = prepare_publication(
+                dataframe, source_row_count=batch.source_row_count, quality=evaluation,
+            )
+            selected_rows = publication.selected_rows
+            log.done(selected_rows=selected_rows)
+
+            # Append to Bronze and save publication evidence before reconciliation.
+            log.start("PUBLISH_BRONZE")
+            manifest = publish_bronze(
+                execution, publication, batch_ref=batch_ref, writer=components.writer,
+                commit_evidence_resolver=components.commit_evidence_resolver,
+                user_metadata=manager.build_commit_metadata(execution, batch_ref=batch_ref),
+            )
+            log.done(
+                published_rows=manifest.published_rows, rejected_rows=manifest.rejected_rows,
+                delta_version=manifest.delta_version, commit_evidence=manifest.commit_evidence_status,
+            )
+            log.start("RECORD_MANIFEST")
+            manager.record_bronze_manifest_result(execution, manifest)
+            log.done()
+
+        # Reconcile using the manifest counts and batch reference.
+        if spec.features.reconciliation:
+            log.start("RECONCILE")
+        else:
+            log.skip("RECONCILE", "enable_reconciliation_false")
+        reconciliation = reconcile(execution, manifest, components.reconciliation_evaluator)
+        if spec.features.reconciliation:
+            log.checked(reconciliation.status, blocked=not reconciliation.passed)
+        log.start("RECORD_RECONCILIATION_RESULT")
+        manager.record_reconciliation_result(reconciliation, batch_ref=batch_ref)
+        log.done(outcome=reconciliation.status)
+        if not reconciliation.passed:
+            raise ProducerRuntimeError("RECONCILIATION_CRITICAL_FAILURE", "RECONCILE", retryable=False)
+
+        if requires_checkpoint:
+            log.start("COMMIT_CHECKPOINT")
             manager.commit_checkpoint(**identity, batch_ref=batch_ref)
-            LOGGER.info("run=%s config=%s batch=%s checkpoint_committed=true", run_id, config_id, batch_ref)
-    except BronzeRunAlreadyClaimedError:
+            log.done(checkpoint_committed="true")
+        else:
+            log.skip("COMMIT_CHECKPOINT", "full_snapshot")
+    except BronzeRunAlreadyClaimedError as error:
+        log.fail(error, "ALREADY_CLAIMED")
         raise
     except Exception as error:
-        diagnostic = describe_bronze_failure(execution, batch_ref=batch_ref, stage=stage, error=error)
-        if result is None:
-            return ProducerRunResult(
-                pipeline_run_id=run_id, source_to_bronze_config_id=config_id,
-                status=BronzeRunStatus.FAILED, error=diagnostic,
-            )
-        return result.model_copy(update={"status": BronzeRunStatus.FAILED, "error": diagnostic})
+        diagnostic = describe_bronze_failure(log.stage, error)
+        if log.stage != "STAGING":  # staging already logged the attempted path
+            log.fail(error, diagnostic.code, stage=diagnostic.stage)
 
-    LOGGER.info("run=%s config=%s batch=%s status=%s", run_id, config_id, batch_ref, result.status)
-    return result
+    return build_run_result(
+        execution, captured_batch_ref=captured_batch_ref, selected_rows=selected_rows,
+        schema_validation=schema, quality=quality,
+        manifest=manifest, reconciliation=reconciliation, error=diagnostic,
+    )
 
 
-def describe_bronze_failure(
-    execution: PreparedBronzeExecution, *, batch_ref: str | None, stage: str, error: Exception,
-) -> BronzeRunError:
-    """Classify and log a stage failure using bounded diagnostics."""
+def describe_bronze_failure(stage: str, error: Exception) -> BronzeRunError:
+    """Classify a stage failure using bounded diagnostics."""
     if isinstance(error, ProducerRuntimeError):
         diagnostic = error.as_contract()
     elif isinstance(error, CheckpointVersionConflictError):
@@ -219,9 +348,4 @@ def describe_bronze_failure(
         diagnostic = BronzeRunError(code=error.code, stage=stage, retryable=error.retryable)
     else:
         diagnostic = BronzeRunError(code=f"{stage}_FAILED", stage=stage, retryable=stage == "PREPARE_BATCH")
-    LOGGER.error(
-        "run=%s config=%s batch=%s stage=%s code=%s error_type=%s",
-        execution.pipeline_run_id, execution.source_to_bronze_config_id,
-        batch_ref, diagnostic.stage, diagnostic.code, type(error).__name__,
-    )
     return diagnostic

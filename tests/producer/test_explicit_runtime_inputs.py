@@ -1,99 +1,51 @@
-"""The data runtime works without any control manager or result handler."""
+"""Explicit Spark stages accept concrete dependencies without a SQL manager."""
 
-from datetime import datetime, timezone
-import inspect
+from unittest.mock import Mock
 
-from enterprise_fabric_framework.producer.capture import DefaultCaptureMethodResolver
-from enterprise_fabric_framework.producer.runtime import ProducerRuntime
-from enterprise_fabric_framework.producer_api import BronzeRunStatus, SourceCursor
-from tests.helpers import execution_template, prepared_execution
-from tests.producer.test_runtime import _DataFrame, _Resolvers
+import pytest
+
+from enterprise_fabric_framework.producer.contracts import BronzeFeatures
+from enterprise_fabric_framework.producer.runtime import (
+    ProducerRuntimeError,
+    evaluate_quality,
+    prepare_publication,
+    publish_bronze,
+    reconcile,
+    validate_schema,
+)
+from enterprise_fabric_framework.quality import QualityEvaluation, QualityRunResult
+from tests.orchestration.test_configuration_preflight import postgres_execution
 
 
-def data_runtime(plan, events):
-    resolvers = _Resolvers(plan, _DataFrame(), events)
-    runtime = ProducerRuntime(
-        execution_spec=prepared_execution(plan).execution_spec,
-        reader=resolvers.source_reader,
-        capture_method=DefaultCaptureMethodResolver().resolve(plan.capture_method_ref),
-        schema_validator=resolvers.schema,
-        quality_evaluator=resolvers.quality.resolve(plan.quality_rules),
-        writer=resolvers.writer.resolve(plan.bronze_writer_ref),
-        reconciliation_evaluator=resolvers.reconciliation.resolve(plan.reconciliation_rules),
+@pytest.mark.parametrize("metadata", [None, "team-owned opaque audit value"])
+def test_disabled_checks_and_explicit_commit_metadata(metadata):
+    execution = postgres_execution(
+        "orders", schema_policy=None,
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
     )
-    return runtime, resolvers
-
-
-def test_data_runtime_has_no_manager_dependency_and_accepts_explicit_metadata():
-    plan = execution_template()
-    events = []
-    runtime, resolvers = data_runtime(plan, events)
-    assert "control_plane" not in inspect.signature(ProducerRuntime).parameters
-    assert "result_handler" not in inspect.signature(ProducerRuntime).parameters
-    execution = prepared_execution(plan)
-    boundary = runtime.prepare_source_boundary(
-        execution, cursor=SourceCursor(),
-        run_started_at=datetime.now(timezone.utc),
+    frame, writer = Mock(), Mock()
+    frame.count.return_value = 7
+    assert validate_schema(execution, frame, None) is None
+    assert evaluate_quality(execution, frame, None) is None
+    publication = prepare_publication(frame, source_row_count=None, quality=None)
+    manifest = publish_bronze(
+        execution, publication, writer=writer, batch_ref="batch://" + "a" * 64,
+        user_metadata=metadata,
     )
-    result = runtime.run(
-        execution=execution, worker_id="dev", source_boundary=boundary,
-        user_metadata="team-owned opaque audit value",
-        before_publish=lambda: events.append("guard"),
+    request = writer.write.call_args.args[0]
+    assert request.dataframe is frame
+    assert request.user_metadata == metadata
+    assert manifest.published_rows == 7
+    assert reconcile(execution, manifest, None).status == "SKIPPED"
+    with pytest.raises(ProducerRuntimeError, match="MANIFEST_IDENTITY_MISMATCH"):
+        reconcile(postgres_execution("other"), manifest, None)
+
+
+def test_quality_evidence_from_another_run_is_rejected():
+    evaluator = Mock()
+    evaluator.evaluate.return_value = QualityEvaluation(
+        valid_dataframe=Mock(), quarantine_dataframe=None,
+        result=QualityRunResult(pipeline_run_id="another-run", overall_status="PASSED", rule_results=()),
     )
-    assert result.status is BronzeRunStatus.SUCCEEDED
-    assert resolvers.writer.writer.requests[0].user_metadata == "team-owned opaque audit value"
-    assert events.count("guard") == 1
-    assert not set(events) & {"claim", "cursor", "manifest", "terminal", "release"}
-
-
-def test_direct_data_runtime_runs_without_lease_or_audit_options():
-    plan = execution_template()
-    runtime, resolvers = data_runtime(plan, [])
-    result = runtime.run(
-        execution=prepared_execution(plan), worker_id="dev", source_boundary=plan.boundary,
-    )
-    assert result.status is BronzeRunStatus.SUCCEEDED
-    assert resolvers.writer.writer.requests[0].user_metadata is None
-
-
-def test_explicit_before_publish_check_blocks_append():
-    plan = execution_template()
-    runtime, resolvers = data_runtime(plan, [])
-
-    def guard():
-        raise RuntimeError("pre-publication check failed")
-
-    result = runtime.run(
-        execution=prepared_execution(plan), worker_id="dev", source_boundary=plan.boundary,
-        before_publish=guard,
-    )
-    assert result.status is BronzeRunStatus.FAILED
-    assert result.error.stage == "VALIDATE_FENCING"
-    assert not resolvers.writer.writer.requests
-
-
-def test_contradictory_explicit_boundary_fails_before_source_read():
-    plan = execution_template()
-    runtime, resolvers = data_runtime(plan, [])
-    result = runtime.run(
-        execution=prepared_execution(plan), worker_id="dev",
-        source_boundary=plan.boundary.model_copy(update={"source_version": 99}),
-    )
-    assert result.status is BronzeRunStatus.FAILED
-    assert result.error.code == "SOURCE_BOUNDARY_MISMATCH"
-    assert resolvers.source_reader.read_count == 0
-    assert not resolvers.writer.writer.requests
-
-
-def test_watermark_data_execution_does_not_require_control_or_lease_resources():
-    plan = execution_template(read_mode="WATERMARK")
-    plan.lease_resource_keys = ()
-    runtime, resolvers = data_runtime(plan, [])
-    execution = prepared_execution(plan)
-    boundary = runtime.prepare_source_boundary(
-        execution, cursor=SourceCursor(),
-        run_started_at=datetime.now(timezone.utc),
-    )
-    result = runtime.run(execution=execution, worker_id="dev", source_boundary=boundary)
-    assert result.status is BronzeRunStatus.SUCCEEDED
-    assert len(resolvers.writer.writer.requests) == 1
+    with pytest.raises(ProducerRuntimeError, match="QUALITY_EVIDENCE_IDENTITY_MISMATCH"):
+        evaluate_quality(postgres_execution("orders"), Mock(), evaluator)

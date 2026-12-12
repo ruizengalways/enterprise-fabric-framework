@@ -18,7 +18,7 @@ def show_native_changes(spark: SparkSession, options: dict[str, str]) -> None:
         username=options["user"],
         password=options["password"],
     )
-    config = SourceReadConfig(source_ref="dbo_customer", read_mode="CDC")
+    config = SourceReadConfig(source_ref="dbo_customer", read_mode="INCREMENTAL", reader_options={"cursor_policy": "LSN"})
     plan = reader.plan_read(config, position=None, started_at=datetime.now(UTC))
     rows = reader.read_batch(config, plan=plan).dataframe
     order = ("__$start_lsn", "__$seqval", "__$operation", "customer_id")

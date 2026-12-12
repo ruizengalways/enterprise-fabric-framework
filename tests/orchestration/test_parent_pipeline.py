@@ -4,10 +4,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from examples import ingest_postgresql_to_bronze as entry
+from examples import run_postgresql_pipeline as entry
 from enterprise_fabric_framework.consumer.delivery import PreparedSilverExecutionGroup
 from enterprise_fabric_framework.orchestration.parent import PipelineRequest
-from enterprise_fabric_framework.producer.contracts import ExecutionGroupResult, ProducerRunResult
+from enterprise_fabric_framework.producer.contracts import BronzeFeatures, ExecutionGroupResult, ProducerRunResult
 
 
 @pytest.mark.parametrize("mode", ["all", "bronze_only", "silver_only"])
@@ -33,7 +33,7 @@ def test_parent_routes_only_selected_children_and_uses_exact_upstream(monkeypatc
     outcome = entry.run_pipeline(request)
     if mode != "silver_only":
         bronze.assert_called_once_with(execution_group_id=None, source_to_bronze_config_ids=("orders",),
-                                       features=None)
+                                       features=BronzeFeatures())
         assert outcome.bronze == bronze.return_value
     else:
         bronze.assert_not_called()
@@ -76,12 +76,31 @@ def test_job_arguments_disable_modules_and_preserve_exact_ids(monkeypatch):
     monkeypatch.setattr(entry, "run_pipeline", run)
     monkeypatch.setattr(sys, "argv", [
         "job.py", "--run-mode", "all", "--bronze-config-ids", '["pg_orders"]',
+        "--staging", "--staging-root", "/tmp/stage",
         "--silver-config-ids", '["orders_v2"]', "--no-schema", "--data-quality", "--no-reconciliation",
     ])
     entry.cli()
     request, = run.call_args.args
     assert request.bronze_config_ids == ("pg_orders",)
     assert request.silver_config_ids == ("orders_v2",)
-    assert run.call_args.kwargs["features"] == entry.BronzeFeatures(
-        schema_enabled=False, data_quality=True, reconciliation=False,
-    )
+    assert run.call_args.kwargs == {
+        "enable_schema": False, "enable_dq": True, "enable_reconciliation": False,
+        "enable_staging": True, "staging_root": "/tmp/stage",
+    }
+
+
+@pytest.mark.parametrize("options", [
+    {"enable_staging": True}, {"enable_staging": "yes"}, {"enable_dq": 0}, {"enable_schema": "off"},
+    {"enable_staging": True, "staging_root": "Files/stage?sig=secret"},
+    {"enable_staging": True, "staging_root": "abfss://user:secret@store/path"},
+    {"enable_staging": True, "staging_root": "/tmp/../stage"},
+])
+def test_invalid_pipeline_switches_stop_before_bronze(monkeypatch, options):
+    monkeypatch.setattr(entry, "load_environment", Mock())
+    monkeypatch.delenv("STAGING_ROOT", raising=False)
+    bronze = Mock()
+    monkeypatch.setattr(entry, "ingest_postgresql", bronze)
+    with pytest.raises(ValueError) as error:
+        entry.run_pipeline(PipelineRequest(run_mode="bronze_only", execution_group_id="daily"), **options)
+    assert "secret" not in str(error.value)
+    bronze.assert_not_called()

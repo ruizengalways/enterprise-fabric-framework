@@ -38,6 +38,8 @@ CREATE TABLE control.source_to_bronze_run (
     read_plan_hash binary(32) NULL,
     checkpoint_read_version bigint NULL,
     captured_batch_hash binary(32) NULL,
+    staging_path nvarchar(2048) NULL,
+    staging_delta_version bigint NULL,
     next_cursor_schema_ref nvarchar(128) NULL,
     next_cursor_payload nvarchar(max) NULL,
     checkpoint_committed bit NOT NULL CONSTRAINT DF_bronze_checkpoint_committed DEFAULT (0),
@@ -59,6 +61,13 @@ CREATE TABLE control.source_to_bronze_run (
             AND ISJSON(next_cursor_payload, OBJECT) = 1)
     )
 );
+GO
+
+-- Existing development volumes may already have the run table.
+IF COL_LENGTH(N'control.source_to_bronze_run', N'staging_path') IS NULL
+    ALTER TABLE control.source_to_bronze_run ADD staging_path nvarchar(2048) NULL;
+IF COL_LENGTH(N'control.source_to_bronze_run', N'staging_delta_version') IS NULL
+    ALTER TABLE control.source_to_bronze_run ADD staging_delta_version bigint NULL;
 GO
 
 IF OBJECT_ID(N'control.source_to_bronze_manifest', N'U') IS NULL

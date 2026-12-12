@@ -53,10 +53,9 @@ class SqlServerCdcReader(SourceReader):
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
     ) -> ReadCapabilities:
-        self._read_method_name(config.read_mode)
         _capture_instance(config.source_ref)
-        if config.reader_options:
-            raise ValueError("SQL Server CDC does not accept reader options")
+        if config.read_mode != "INCREMENTAL" or config.reader_options != {"cursor_policy": "LSN"}:
+            raise ValueError("SQL Server CDC requires INCREMENTAL with cursor_policy=LSN")
         return ReadCapabilities(requires_checkpoint=True)
 
     def plan_read(

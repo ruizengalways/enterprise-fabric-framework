@@ -1,125 +1,363 @@
-"""Per-table composition through the public scheduled workflow."""
+"""Public Bronze entry points must persist the same evidence in the same order."""
 
-from dataclasses import replace
-import inspect
-import json
+from unittest.mock import Mock, patch
 
-from examples import ingest_delta_sharing_execution_group_to_bronze as launcher
-from enterprise_fabric_framework.control_plane import SqlBronzeControlPlaneManager
-from enterprise_fabric_framework.orchestration import BronzeExecutionSettings, build_runtime
-from enterprise_fabric_framework.producer.runtime import ProducerRuntime
-from enterprise_fabric_framework.producer.writers import BronzeWriterResolver
-from enterprise_fabric_framework.producer_api import BronzeRunStatus, ExecutionGroupStatus
-from tests.control_plane.test_sql_bronze_manager import _Database
-from tests.examples.test_ingest_delta_sharing_execution_group_to_bronze import _custom_dependencies, _run_launcher
-from tests.helpers import prepared_execution
-from tests.producer.test_runtime import _DataFrame, _Resolvers
+import pytest
 
-
-class Writers(BronzeWriterResolver):
-    def __init__(self, writers):
-        self.writers = writers
-        self.calls = []
-
-    @property
-    def supported_refs(self):
-        return frozenset(self.writers)
-
-    def resolve(self, reference):
-        self.calls.append(reference)
-        return self.writers[reference]
+from examples import ingest_postgresql_to_bronze as launcher
+from enterprise_fabric_framework.orchestration import bronze
+from enterprise_fabric_framework.producer.contracts import BronzeFeatures
+from enterprise_fabric_framework.producer.readers import JdbcReader
+from enterprise_fabric_framework.quality import QualityEvaluation, QualityRunResult
+from enterprise_fabric_framework.reconciliation import ReconciliationResult
+from enterprise_fabric_framework.schema import SchemaValidationResult
+from tests.orchestration.test_configuration_preflight import (
+    configure_group,
+    postgres_execution,
+)
 
 
-def test_two_tables_receive_distinct_bound_runtimes_and_reuse_configured_readers(monkeypatch):
-    database = _Database()
-    database.cursor_state = None
-    database.configuration_row["watermark_initial_value"] = None
-    database.configuration_rows = [database.configuration_row, {
-        **database.configuration_row,
-        "source_to_bronze_config_id": "producer-102",
-        "source_reader": "other_reader",
-        "source_ref": "share.partner.products",
-        "bronze_relation_ref": "bronze.products",
-        "read_mode": "WATERMARK",
-        "capture_method_ref": "watermark@1",
-        "watermark_column": "modified_at",
-        "watermark_initial_value": "2026-01-01T00:00:00Z",
-        "bronze_writer_ref": "delta_snapshot@1",
-    }]
-    manager = SqlBronzeControlPlaneManager(database.connect)
-    dependencies, first = _custom_dependencies(database.plan)
-    second = _Resolvers(database.plan, _DataFrame(), [])
-    writers = Writers({
-        "delta_event_log@1": first.writer.writer,
-        "delta_snapshot@1": second.writer.writer,
-    })
-    dependencies = replace(
-        dependencies,
-        source_readers={"partner_share": first.source_reader, "other_reader": second.source_reader},
-        bronze_writer_resolver=writers,
+@pytest.fixture(params=["postgres", "group"])
+def run_tables(request, postgres_launcher):
+    manager, _, spark = postgres_launcher
+    reader = JdbcReader(spark, url="jdbc:test", username="test", password="fixture")
+
+    def run(*executions):
+        configure_group(manager, *executions)
+        if request.param == "postgres":
+            return launcher.main()
+        return bronze.run_bronze_group(
+            manager, manager.prepare_execution.return_value, resolve_reader=lambda name: reader,
+        )
+
+    return run
+
+
+@pytest.mark.parametrize("failure", [
+    None, "schema_block", "dq_block", "recon_block",
+    "record_schema_result", "record_quality_result", "record_bronze_manifest_result",
+    "record_reconciliation_result", "commit_checkpoint",
+])
+def test_evidence_order_and_stop_points(postgres_launcher, run_tables, failure, caplog):
+    caplog.set_level("INFO", logger=bronze.LOGGER.name)
+    manager, _, _ = postgres_launcher
+    execution = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        quality_rules=[dict(rule_id="key", capability_ref="not_null@1", rule_order=0, column_names=["id"])],
+        initial_value="2025-01-01T00:00:00Z",
     )
-    built = []
-
-    def tracked_builder(config, dependencies):
-        runtime = build_runtime(config, dependencies)
-        built.append(runtime)
-        return runtime
-
-    monkeypatch.setattr(launcher, "build_runtime", tracked_builder)
-    result = _run_launcher(monkeypatch,
-        BronzeExecutionSettings(execution_group_id="crm_daily", worker_id="dev"), dependencies, manager,
+    frame = Mock()
+    frame.persist.return_value = frame
+    schema = SchemaValidationResult(
+        pipeline_run_id="run-1", schema_ref="orders", actual_columns=(),
+        status="FAILED" if failure == "schema_block" else "PASSED",
     )
-    assert result.status is ExecutionGroupStatus.SUCCEEDED
-    assert len(built) == 2 and built[0] is not built[1]
-    assert built[0]._reader is first.source_reader
-    assert built[1]._reader is second.source_reader
-    assert built[0]._capture_method.capture_mode == "FULL"
-    assert built[1]._capture_method.capture_mode == "WATERMARK"
-    assert built[0]._writer is first.writer.writer
-    assert built[1]._writer is second.writer.writer
-    assert first.source_reader.read_count == second.source_reader.read_count == 1
-    assert len(first.writer.writer.requests) == len(second.writer.writer.requests) == 1
-    assert writers.calls == ["delta_event_log@1", "delta_snapshot@1"]
-    for runtime in built:
-        assert not any(name.endswith("_resolver") for name in vars(runtime)
-                       if name != "_commit_evidence_resolver")
-    assert not any(name.endswith("_resolver") for name in inspect.signature(ProducerRuntime).parameters
-                   if name != "commit_evidence_resolver")
-
-
-def test_one_builder_failure_does_not_claim_that_table_or_stop_later_tables(monkeypatch):
-    database = _Database()
-    database.configuration_rows = [{
-        **database.configuration_row, "bronze_writer_ref": "missing@1",
-    }, {
-        **database.configuration_row,
-        "source_to_bronze_config_id": "producer-102",
-    }]
-    manager = SqlBronzeControlPlaneManager(database.connect)
-    dependencies, components = _custom_dependencies(database.plan)
-    result = _run_launcher(monkeypatch,
-        BronzeExecutionSettings(execution_group_id="crm_daily", worker_id="dev"), dependencies, manager,
+    quality = QualityEvaluation(
+        valid_dataframe=frame, quarantine_dataframe=None,
+        result=QualityRunResult(
+            pipeline_run_id="run-1", overall_status="FAILED" if failure == "dq_block" else "PASSED",
+            rule_results=(), evaluated_rows=3, accepted_rows=3,
+        ),
     )
-    assert result.status is ExecutionGroupStatus.PARTIAL_FAILURE
-    assert result.run_results[0].error.code == "UNSUPPORTED_CAPABILITY"
-    assert result.run_results[1].status is BronzeRunStatus.SUCCEEDED
-    claims = [json.loads(values[0])["source_to_bronze_config_id"]
-              for statement, values in database.calls if "DECLARE @required TABLE" in statement]
-    assert claims == ["producer-102"]
-    assert len(components.writer.writer.requests) == 1
+    order = [
+        "record_schema_result", "record_quality_result", "append", "record_bronze_manifest_result",
+        "reconcile", "record_reconciliation_result", "commit_checkpoint",
+    ]
+    if failure in order:
+        getattr(manager, failure).side_effect = RuntimeError("SQL unavailable")
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=frame),
+        patch.object(bronze.SparkSchemaValidator, "validate", return_value=schema),
+        patch.object(bronze.DefaultQualityEvaluatorResolver, "resolve") as dq,
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writer,
+        patch.object(bronze.DefaultReconciliationEvaluatorResolver, "resolve") as recon,
+    ):
+        dq.return_value.evaluate.return_value = quality
+        recon.return_value.evaluate.return_value = ReconciliationResult(
+            pipeline_run_id="run-1", status="FAILED" if failure == "recon_block" else "PASSED",
+            passed=failure != "recon_block", rule_results=(),
+        )
+        manager.attach_mock(recon.return_value.evaluate, "reconcile")
+        manager.attach_mock(writer.return_value.write, "append")
+        result, = run_tables(execution).run_results
+    stop = {
+        "schema_block": "record_schema_result", "dq_block": "record_quality_result",
+        "recon_block": "record_reconciliation_result",
+    }.get(failure, failure)
+    expected = order[:order.index(stop) + 1] if stop else order
+    assert [c[0] for c in manager.mock_calls if c[0] in order] == expected
+    assert (result.manifest is not None) == ("append" in expected)
+    if "record_quality_result" in expected:
+        assert result.source_read.selected_rows == 3
+    assert result.status == ("FAILED" if failure else "SUCCEEDED")
+    manager.record_bronze_run_result.assert_called_once_with(result)
+    frame.unpersist.assert_called_once()
+    if failure:
+        assert f"stage={result.error.stage} status=FAILED code={result.error.code}" in caplog.text
+        assert "SQL unavailable" not in caplog.text
+    if failure in ("schema_block", "dq_block", "recon_block"):
+        blocked = caplog.text.index(f"stage={result.error.stage} status=BLOCKED")
+        evidence = caplog.text.index(f"stage={stop.upper()} status=SUCCEEDED")
+        failed = caplog.text.index(f"stage={result.error.stage} status=FAILED")
+        assert blocked < evidence < failed
 
 
-def test_bound_runtime_rejects_different_table_configuration_before_reading():
-    database = _Database()
-    dependencies, components = _custom_dependencies(database.plan)
-    execution = prepared_execution(database.plan)
-    runtime = build_runtime(execution.execution_spec, dependencies)
-    other = execution.model_copy(update={"execution_spec": execution.execution_spec.model_copy(
-        update={"bronze_relation_ref": "bronze.other"},
-    )})
-    result = runtime.run(
-        execution=other, worker_id="dev", source_boundary=database.plan.boundary,
+def test_invalid_writer_blocks_whole_group(postgres_launcher, run_tables):
+    manager, _, _ = postgres_launcher
+    outcome = run_tables(postgres_execution("bad", bronze_writer="missing@1"), postgres_execution("ok"))
+    assert [r.status for r in outcome.run_results] == ["FAILED", "DEFERRED"]
+    manager.mark_bronze_run_running.assert_not_called()
+
+
+def test_bound_components_reject_another_spec_before_claim(postgres_launcher):
+    manager, _, spark = postgres_launcher
+    configure_group(manager, postgres_execution("orders"))
+    reader = JdbcReader(spark, url="jdbc:test", username="test", password="fixture")
+    components, _ = bronze.preflight_bronze_group(
+        manager.prepare_execution.return_value, resolve_reader=lambda name: reader,
     )
-    assert result.error.code == "RUNTIME_CONFIGURATION_MISMATCH"
-    assert not components.writer.writer.requests
-    assert components.source_reader.read_count == 0
+    other = postgres_execution("orders", bronze_target="bronze.other")
+    with pytest.raises(ValueError, match="configuration"):
+        bronze.run_bronze_table(manager, other, components["orders"])
+    manager.mark_bronze_run_running.assert_not_called()
+
+
+def test_table_failure_does_not_block_peer(postgres_launcher, run_tables):
+    manager, _, _ = postgres_launcher
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+    first = postgres_execution("first", features=features)
+    second = postgres_execution("second", features=features, bronze_writer="delta_snapshot@1")
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 2
+    with (
+        patch.object(JdbcReader, "read_full", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as resolve,
+    ):
+        writers = [Mock(), Mock()]
+        resolve.side_effect = writers
+        writers[0].write.side_effect = RuntimeError("write failed")
+        outcome = run_tables(first, second)
+    assert outcome.status == "PARTIAL_FAILURE"
+    assert [r.status for r in outcome.run_results] == ["FAILED", "SUCCEEDED"]
+    assert writers[1].write.call_args.args[0].target_table == "bronze.second"
+    assert manager.record_bronze_run_result.call_count == 2
+
+
+@pytest.mark.parametrize("schema_enabled", [True, False])
+@pytest.mark.parametrize("dq_enabled", [True, False])
+@pytest.mark.parametrize("recon_enabled", [True, False])
+@pytest.mark.parametrize("staging", [True, False])
+def test_pipeline_switches(
+    postgres_launcher, monkeypatch, schema_enabled, dq_enabled, recon_enabled, staging,
+):
+    from examples import run_postgresql_pipeline as parent
+
+    manager, _, _ = postgres_launcher
+    monkeypatch.setattr(parent, "load_environment", Mock())
+    monkeypatch.setattr(parent, "os", launcher.os)
+    for name in ("ENABLE_SCHEMA", "ENABLE_DATA_QUALITY", "ENABLE_RECONCILIATION", "ENABLE_STAGING"):
+        monkeypatch.setitem(launcher.os.environ, name, "true")
+    root = "Files/_staging/source_to_bronze"
+    features = BronzeFeatures(
+        schema_enabled=schema_enabled, data_quality=dq_enabled, reconciliation=recon_enabled,
+        staging_root=root if staging else None,
+    )
+    configure_group(manager, postgres_execution(
+        "orders", features=features, read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2000-01-01T00:00:00Z",
+    ))
+    source, staged = Mock(), Mock()
+    frame = staged if staging else source
+    frame.persist.return_value = frame
+    frame.count.return_value = 2
+    spark = source.sparkSession
+    spark.sql.return_value.first.return_value = Mock(version=0, userMetadata="batch://" + "a"*64)
+    read = spark.read.format.return_value
+    read.option.return_value.load.return_value = staged
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=source),
+        patch.object(bronze, "SparkSchemaValidator") as schema,
+        patch.object(bronze.DefaultQualityEvaluatorResolver, "resolve") as dq,
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+        patch.object(bronze.DefaultReconciliationEvaluatorResolver, "resolve") as recon,
+    ):
+        schema.return_value.validate.return_value = SchemaValidationResult(
+            pipeline_run_id="run-1", schema_ref="orders", actual_columns=(), status="PASSED",
+        )
+        dq.return_value.evaluate.return_value = QualityEvaluation(
+            valid_dataframe=frame, quarantine_dataframe=None,
+            result=QualityRunResult(
+                pipeline_run_id="run-1", overall_status="PASSED", rule_results=(),
+                evaluated_rows=2, accepted_rows=2,
+            ),
+        )
+        recon.return_value.evaluate.return_value = ReconciliationResult(
+            pipeline_run_id="run-1", status="PASSED", passed=True, rule_results=(),
+        )
+        result, = parent.run_pipeline(
+            parent.PipelineRequest(run_mode="bronze_only", bronze_config_ids=("orders",)),
+            enable_schema=str(schema_enabled), enable_dq=dq_enabled, enable_reconciliation=str(recon_enabled),
+            enable_staging=str(staging), staging_root=root if staging else "ignored?sig=secret",
+        ).bronze.run_results
+    assert result.status == "SUCCEEDED", result.to_json()
+    assert manager.load_configurations.call_args.kwargs["features"] == features
+    assert schema.called == schema.return_value.validate.called == schema_enabled
+    assert manager.record_schema_result.called == schema_enabled
+    assert dq.called == dq.return_value.evaluate.called == dq_enabled
+    assert manager.record_quality_result.called == dq_enabled
+    assert recon.called == recon.return_value.evaluate.called == recon_enabled
+    assert result.reconciliation.status == ("PASSED" if recon_enabled else "SKIPPED")
+    manager.record_reconciliation_result.assert_called_once()
+    manager.commit_checkpoint.assert_called_once()
+    evidence = manager.record_captured_batch.call_args.kwargs
+    if staging:
+        path = root + "/orders/run-1/"
+        source.write.format.return_value.mode.assert_called_once_with("errorifexists")
+        read.option.assert_called_once_with("versionAsOf", 0)
+        read.option.return_value.load.assert_called_once_with(path)
+        assert evidence["staging_path"] == path and evidence["staging_delta_version"] == 0
+        source.persist.assert_not_called()
+    else:
+        assert not source.write.mock_calls and not spark.read.mock_calls
+        assert all("delta.`" not in query.args[0] for query in spark.sql.call_args_list)
+        assert evidence["staging_path"] is None and evidence["staging_delta_version"] is None
+    frame.persist.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["write", "version", "read"])
+def test_unverified_staging_blocks_capture(postgres_launcher, run_tables, failure, caplog):
+    manager, _, _ = postgres_launcher
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False, staging_root="/tmp/test")
+    execution = postgres_execution(
+        "orders", features=features, read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2000-01-01T00:00:00Z",
+    )
+    frame = Mock()
+    spark = frame.sparkSession
+    spark.sql.return_value.first.return_value = Mock(
+        version=0, userMetadata="wrong" if failure == "version" else "batch://" + "a"*64,
+    )
+    if failure == "write":
+        frame.write.format.return_value.mode.return_value.option.return_value.save.side_effect = RuntimeError("secret")
+    if failure == "read":
+        spark.read.format.return_value.option.return_value.load.side_effect = RuntimeError("secret")
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writer,
+    ):
+        result, = run_tables(execution).run_results
+    assert result.error.stage == "STAGING" and not result.error.retryable
+    assert "status=FAILED path=/tmp/test/orders/run-1/" in caplog.text and "secret" not in caplog.text
+    manager.record_captured_batch.assert_not_called()
+    writer.return_value.write.assert_not_called()
+    manager.commit_checkpoint.assert_not_called()
+
+
+def test_audit_trail_uses_existing_counts_and_skips_disabled_steps(postgres_launcher, run_tables, caplog):
+    import re
+
+    caplog.set_level("INFO")
+    manager, _, _ = postgres_launcher
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 0
+    with (
+        patch.object(JdbcReader, "read_full", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+    ):
+        outcome = run_tables(postgres_execution("orders", features=features))
+    assert outcome.status == "SUCCEEDED"
+    frame.count.assert_called_once()
+    events = [r.getMessage() for r in caplog.records if "stage=" in r.getMessage()]
+    assert all(re.search(r"utc=\S+Z run=(?:run-1|-) .*elapsed_ms=\d+", line) for line in events)
+    for stage in ("PREFLIGHT", "CLAIM", "PLAN_READ", "PIN_READ_PLAN", "READ_SOURCE", "RECORD_CAPTURED_BATCH",
+                  "PREPARE_BATCH", "COUNT_SOURCE_ROWS", "PUBLISH_BRONZE", "RECORD_MANIFEST",
+                  "RECORD_RECONCILIATION_RESULT", "RECORD_TABLE_RESULT", "RECORD_GROUP_RESULT"):
+        assert [line.split("status=")[1].split()[0] for line in events if f"stage={stage} " in line] == [
+            "STARTED", "SUCCEEDED",
+        ]
+    for stage in ("FETCH_CHECKPOINT", "STAGING", "VALIDATE_SCHEMA", "EVALUATE_QUALITY", "RECONCILE", "COMMIT_CHECKPOINT"):
+        assert any(f"stage={stage} status=SKIPPED reason=" in line for line in events)
+    assert any("stage=PUBLISH_BRONZE status=SUCCEEDED" in line and "published_rows=0" in line
+               and "batch=batch://" in line for line in events)
+    assert "outcome=SUCCEEDED" in events[-1]
+
+
+@pytest.mark.parametrize("failure,stage", [
+    ("record_bronze_run_result", "RECORD_TABLE_RESULT"),
+    ("record_execution_group_result", "RECORD_GROUP_RESULT"),
+])
+def test_finalization_errors_log_stage_without_private_details(postgres_launcher, run_tables, caplog, failure, stage):
+    manager, _, _ = postgres_launcher
+    getattr(manager, failure).side_effect = RuntimeError("token=secret-value")
+    with pytest.raises(RuntimeError, match="secret-value"):
+        run_tables(postgres_execution("orders", bronze_writer="missing@1"))
+    assert f"stage={stage} status=FAILED" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert "secret-value" not in caplog.text
+
+
+@pytest.mark.parametrize("sharing", [True, False])
+@pytest.mark.parametrize("incremental", [True, False])
+@pytest.mark.parametrize("count", [0, 7])
+def test_managed_physical_override_preserves_source_count(postgres_launcher, sharing, incremental, count):
+    from enterprise_fabric_framework.producer.readers import DeltaSharingReader, SourceReadEvidence, SourceReadResult
+
+    manager, _, spark = postgres_launcher
+    frame = Mock()
+    frame.persist.return_value = frame
+
+    class CountedReader(DeltaSharingReader if sharing else JdbcReader):
+        def _source_version(self, table_name):
+            return 17 if sharing else None
+
+        def read(self, mode, **args):
+            raise AssertionError("standalone dispatch reached by managed workflow")
+
+        def read_full(self, table_name, *, version=None):
+            assert version == (17 if sharing else None)
+            return SourceReadResult(frame, SourceReadEvidence("FULL", {}, count))
+
+        def read_watermark(self, table_name, *, watermark_column, lower_bound, upper_bound, version=None):
+            assert version == (17 if sharing else None)
+            assert lower_bound < upper_bound
+            return SourceReadResult(frame, SourceReadEvidence("WATERMARK", {}, count))
+
+    reader = (CountedReader(spark, profile_path="/fixture") if sharing else
+              CountedReader(spark, url="jdbc:fixture", username="test", password="fixture"))
+    options = dict(read_mode="INCREMENTAL", cursor_column="modified_at",
+                   initial_value="2000-01-01T00:00:00Z") if incremental else {}
+    configure_group(manager, postgres_execution(
+        "orders", source_ref="share.crm.orders" if sharing else "crm.orders",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False), **options,
+    ))
+    with patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writer:
+        result, = bronze.run_bronze_group(
+            manager, manager.prepare_execution.return_value, resolve_reader=lambda name: reader,
+        ).run_results
+    assert result.status == "SUCCEEDED", result.to_json()
+    assert result.source_read.selected_rows == result.manifest.published_rows == count
+    assert writer.return_value.write.call_args.args[0].dataframe is frame
+    frame.count.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [None, 0, 5])
+def test_last_known_count_on_failure(postgres_launcher, run_tables, count):
+    frame = Mock()
+    frame.persist.return_value = frame
+    if count is None:
+        frame.count.side_effect = RuntimeError("count failed")
+    else:
+        frame.count.return_value = count
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+    with (
+        patch.object(JdbcReader, "read_full", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writer,
+    ):
+        writer.return_value.write.side_effect = RuntimeError("append failed")
+        result, = run_tables(postgres_execution("orders", features=features)).run_results
+    assert result.error.stage == ("COUNT_SOURCE_ROWS" if count is None else "PUBLISH_BRONZE")
+    assert result.source_read.selected_rows == count
+    frame.count.assert_called_once()

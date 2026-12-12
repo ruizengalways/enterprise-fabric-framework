@@ -17,5 +17,4 @@ Bronze supports two modes:
   only when nullable.
 
 A mismatch fails before DQ and publication. Schema evolution is a manager-preparation/governance action, not a
-writer side effect. Silver remains strict: every Silver schema change requires an independent
-contract version, target relation, and checkpoint.
+writer side effect. [Silver schema and versioning](../architecture/BRONZE_TO_SILVER_LIFE_CYCLE.md) remain future design work.

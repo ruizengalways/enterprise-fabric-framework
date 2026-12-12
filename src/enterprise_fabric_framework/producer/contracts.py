@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import StrEnum
+import re
 from typing import Annotated, Literal, Self
 
-from pydantic import AliasChoices, AfterValidator, ConfigDict, Field, JsonValue, StringConstraints, model_validator
+from pydantic import AliasChoices, AfterValidator, ConfigDict, Field, JsonValue, model_validator
 from pydantic.dataclasses import dataclass
 
 from enterprise_fabric_framework.contracts import (
@@ -33,7 +34,7 @@ def _bounded_json_object(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 SourceOptions = Annotated[dict[str, JsonValue], AfterValidator(_bounded_json_object)]
-ReadMode = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+ReadMode = Literal["FULL", "INCREMENTAL"]
 BatchRef = Annotated[str, Field(pattern=r"^batch://[0-9a-f]{64}$")]
 
 
@@ -88,13 +89,29 @@ class PinnedReadPlan(JsonContract):
     plan: ReadPlan
 
 
-@dataclass(frozen=True, kw_only=True, config=ConfigDict(extra="forbid"))
+# Restrict paths before they can enter logs, Spark SQL or the frozen spec.
+_STAGING_ROOT = re.compile(
+    r"(?:(?:file://|dbfs:)?/|Files/|abfss://[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+/)"
+    r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
+)
+
+
+@dataclass(frozen=True, kw_only=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class BronzeFeatures:
     """Modules selected for the lifetime of a prepared execution."""
 
     schema_enabled: bool = True
     data_quality: bool = True
     reconciliation: bool = True
+    staging_root: str | None = None
+
+    def __post_init__(self) -> None:
+        root = self.staging_root
+        if root is not None and (
+            len(root) > 1400 or not _STAGING_ROOT.fullmatch(root)
+            or any(part in (".", "..") for part in root.split("/"))
+        ):
+            raise ValueError("staging_root must be a credential-free storage path")
 
 
 class ProducerExecutionSpec(JsonContract):

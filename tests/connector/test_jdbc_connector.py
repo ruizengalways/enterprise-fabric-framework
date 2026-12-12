@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from enterprise_fabric_framework.connector import JdbcConnector
+from enterprise_fabric_framework.producer.readers import JdbcReader
 
 
 class _Reader:
@@ -32,15 +32,15 @@ class _Spark:
 
 def test_jdbc_connector_owns_only_physical_spark_options() -> None:
     spark = _Spark()
-    connector = JdbcConnector(
+    connector = JdbcReader(
         spark,
-        "jdbc:sqlserver://crm.example:1433;databaseName=crm",
-        "runtime-user",
-        "runtime-password",
-        {"driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver", "fetchsize": "1000"},
+        url="jdbc:sqlserver://crm.example:1433;databaseName=crm",
+        username="runtime-user",
+        password="runtime-password",
+        options={"driver": "com.microsoft.sqlserver.jdbc.SQLServerDriver", "fetchsize": "1000"},
     )
 
-    connector.read("dbo.customer")
+    connector.read_full("dbo.customer")
 
     assert spark.read.values == {
         "format": "jdbc",
@@ -65,24 +65,24 @@ def test_jdbc_connector_owns_only_physical_spark_options() -> None:
 def test_jdbc_connector_rejects_executable_or_non_identifier_table_refs(
     table_ref: str,
 ) -> None:
-    connector = JdbcConnector(
+    connector = JdbcReader(
         _Spark(),
-        "jdbc:sqlserver://crm.example:1433",
-        "runtime-user",
-        "runtime-password",
-        {},
+        url="jdbc:sqlserver://crm.example:1433",
+        username="runtime-user",
+        password="runtime-password",
+        options={},
     )
 
     with pytest.raises(ValueError, match="dotted identifier"):
-        connector.read(table_ref)
+        connector.read_full(table_ref)
 
 
 def test_jdbc_connector_rejects_options_that_override_owned_fields() -> None:
     with pytest.raises(ValueError, match="reserved names"):
-        JdbcConnector(
+        JdbcReader(
             _Spark(),
-            "jdbc:sqlserver://crm.example:1433",
-            "runtime-user",
-            "runtime-password",
-            {"dbtable": "(SELECT secret FROM dbo.customer) query"},
+            url="jdbc:sqlserver://crm.example:1433",
+            username="runtime-user",
+            password="runtime-password",
+            options={"dbtable": "(SELECT secret FROM dbo.customer) query"},
         )

@@ -5,7 +5,7 @@
       "name": "Ingest registered PostgreSQL tables to Bronze",
       "type": "debugpy",
       "request": "launch",
-      "module": "examples.ingest_postgresql_to_bronze",
+      "module": "examples.run_postgresql_pipeline",
       "cwd": "${workspaceFolder}"
     }
   ]

@@ -3,6 +3,7 @@
 from .coinbase_websocket_reader import CoinbaseWebSocketReader
 from .delta_sharing_reader import DeltaSharingReader
 from .http_api_reader import CitiBikeApiReader, GitHubIssuesApiReader, HttpApiReader, OpenSkyApiReader
+from .feed_reader import TokenReader, VersionReader
 from .jdbc_reader import JdbcReader
 from .postgres_cdc_reader import PostgresCdcReader
 from .sql_server_cdc_reader import SqlServerCdcReader
@@ -37,5 +38,7 @@ __all__ = [
     "SourceReaderResolver",
     "SqlServerCdcReader",
     "UsgsApiReader",
+    "TokenReader",
+    "VersionReader",
     "WikimediaSseReader",
 ]

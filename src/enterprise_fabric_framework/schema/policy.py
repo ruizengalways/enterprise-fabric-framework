@@ -28,10 +28,10 @@ class FrozenSchemaPolicy(JsonContract):
     mode: SchemaMode
     columns: tuple[FrozenSchemaColumn, ...]
 
-    def validate_watermark_column(self, column_name: str | None) -> None:
+    def validate_cursor_column(self, column_name: str | None) -> None:
         if self.mode is SchemaMode.STRICT and column_name is not None:
             if not any(column.name.casefold() == column_name.casefold() for column in self.columns):
-                raise ValueError(f"watermark_column {column_name!r} is missing from the declared source schema")
+                raise ValueError(f"cursor_column {column_name!r} is missing from the declared source schema")
 
 
 __all__ = [

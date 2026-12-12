@@ -2,15 +2,21 @@
 
 ## Repository scope
 
-This repository owns bounded batch processing from Source to Bronze and from Bronze to Silver in
-Microsoft Fabric. Streaming ingestion, processing, and their control state belong in a separate
-repository. A batch Silver consumer may read a compatible Bronze Delta relation published by an
-external streaming job.
+The supported workflow is bounded Source-to-Bronze batch ingestion in Spark and Delta.
+Deployment code owns platform scheduling and workspace items. Streaming ingestion and its
+control state belong in a separate repository.
 
-## Current production use case
+## Batch reader design
 
-The framework runs metadata-configured, Spark-native Source-to-Bronze deliveries in Microsoft
-Fabric. Runs select an optional named group, explicit configuration IDs, or a subset within a group.
+Every scheduled or manual invocation processes a finite selection and exits. A team onboarding
+a new dataset should be able to choose a [batch reader template](architecture/SOURCE_TO_BRONZE_PIPELINE.md#batch-reader-templates),
+bind a connection, and supply metadata. Use the same pipeline for a full snapshot or incremental
+progress. Source-specific cursor semantics stay with the reader. PostgreSQL is the reference
+source for end-to-end acceptance of the new design.
+
+## Implemented batch workflow
+
+The framework runs metadata-configured, Spark-native Source-to-Bronze deliveries. Runs select an optional named group, explicit configuration IDs, or a subset within a group.
 This supports targeted development/debugging and teams without named execution groups.
 The launcher loads enabled parameters before preparation. Direct ID selection supports targeted
 development and debugging against registered configurations.
@@ -21,35 +27,22 @@ group. There are no per-table Bronze-run or delivery IDs. Each physical write in
 ordinary append; repeating it may append duplicates, which is accepted behavior. Business rows
 remain in Spark/Delta. Only bounded, versioned evidence crosses the SQL control-plane boundary.
 
-The certified first slice supports:
+The current implementation supports:
 
-- Delta Sharing `FULL` and inclusive-lower/exclusive-upper `WATERMARK` reads with the reader obtaining a provider-supported
-  source version;
-- JDBC `FULL` and inclusive-lower/exclusive-upper `WATERMARK` reads from a dotted table identifier,
-  with connection settings supplied to configured reader instances; retry stability depends on source
-  snapshot/isolation guarantees because JDBC does not expose a source version here;
-- bounded SQL Server native `CDC` reads with a committed LSN cursor and append-only Bronze
-  change history for deployments that schedule incremental loads;
+- Delta Sharing snapshots and timestamp intervals with a pinned source version
+- JDBC snapshots, timestamp intervals, integral IDs and composite timestamp/ID keys
+- SQL Server CDC via bounded LSN ranges
+- TOKEN and VERSION templates with deployment-supplied source adapters
+- optional run-scoped [Delta staging](architecture/SOURCE_TO_BRONZE_PIPELINE.md#optional-delta-staging) before validation
 - strict or additive-nullable schema validation;
 - ordinary append-only Delta event-log or snapshot deliveries without framework deduplication;
 - `not_null@1` data quality with warning or publication-failing behavior; and
 - `row_count_balance@1` reconciliation.
 
-Silver control-plane preparation additionally supports optional explicit Bronze-Run dependency
-checks, independent ready/skipped decisions, and an audited dependency override. This serves
-partial upstream failure and externally managed Bronze input use cases. See
-[the canonical control-plane contract](architecture/BRONZE_TO_SILVER_CONTROL_PLANE.md#bronze-to-silver-configuration).
-It does not execute Silver processing.
-
-HTTP ingestion, Bronze quarantine, Silver execution, Gold logic, and Fabric
-workspace items are outside this milestone. Metadata cannot select arbitrary Python or SQL.
-
-## Shared Bronze use case
-
-One retained append-only Bronze relation may feed independent Silver v1 and v2 configurations.
-Each consumer owns a distinct target and may progress independently. Producer
-plans, manifests and cursors never contain Silver progress and the producer does not fan
-out or coordinate Silver versions.
+The package supplies no managed HTTP client or version-change service binding.
+Bronze quarantine and Gold logic are outside the scope.
+Metadata selects registered components by name. Silver processing is future work, with an
+[experimental preparation prototype](architecture/BRONZE_TO_SILVER_CONTROL_PLANE.md) for development.
 
 ## Extension model
 

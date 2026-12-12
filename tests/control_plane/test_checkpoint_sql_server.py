@@ -1,7 +1,8 @@
 """Exercise the packaged SQL against a freshly initialized development control database."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
+import json
 import os
 from threading import Barrier
 from uuid import uuid4
@@ -22,7 +23,7 @@ from enterprise_fabric_framework.producer.contracts import (
     CursorPosition,
     ReadPlan,
 )
-from enterprise_fabric_framework.producer.readers import CapturedBatch, ReadCapabilities, SourceReader, SourceReaderResolver
+from enterprise_fabric_framework.producer.readers import JdbcReader, SourceReaderResolver
 from enterprise_fabric_framework.reconciliation import ReconciliationResult
 
 
@@ -43,9 +44,11 @@ def config(live_manager):
         """
         INSERT metadata.source_to_bronze_config (
             source_to_bronze_config_id, source_to_bronze_config_name,
-            source_ref, source_reader, read_mode, bronze_target, bronze_writer
+            source_ref, source_reader, read_mode, bronze_target, bronze_writer, reader_options_json
         ) VALUES (
-            :id, :id, N'orders', N'keyset_reader', N'keyset', :id, N'delta_event_log@1'
+            :id, :id, N'orders', N'orders_jdbc', N'INCREMENTAL', :id, N'delta_event_log@1',
+            N'{"cursor_policy":"COMPOSITE","cursor_columns":["updated_at","order_id"],
+               "initial_value":["2000-01-01T00:00:00Z",0],"batch_size":1}'
         );
         """,
         {"id": config_id},
@@ -123,41 +126,9 @@ def test_candidate_cannot_commit_without_evidence_for_its_batch(live_manager, co
     assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None
 
 
-class _KeysetReader(SourceReader):
-    """Bounded test source using a Spark DataFrame and a compound position."""
-
-    def __init__(self, frame):
-        self.frame = frame
-
-    def validate_config(self, config, *, schema_policy):
-        assert config.read_mode == "keyset"
-        return ReadCapabilities(requires_checkpoint=True)
-
-    def plan_read(self, config, *, position, started_at: datetime):
-        if position is not None:
-            assert position.schema_ref == "cursor.test_keyset@1"
-        return ReadPlan(payload={"after": position.payload["key"] if position else None, "limit": 1})
-
-    def read_batch(self, config, *, plan):
-        from pyspark.sql import functions as F
-
-        after = plan.payload["after"]
-        frame = self.frame
-        if after is not None:
-            timestamp = F.col("updated_at")
-            frame = frame.where(
-                (timestamp > after["updated_at"])
-                | ((timestamp == after["updated_at"]) & (F.col("order_id") > after["order_id"]))
-            )
-        selected = frame.orderBy("updated_at", "order_id").limit(plan.payload["limit"])
-        last = selected.select("updated_at", "order_id").first()
-        return CapturedBatch(
-            selected,
-            CursorPosition(schema_ref="cursor.test_keyset@1", payload={"key": last.asDict()}),
-        )
-
-
-def test_compound_reader_twice_through_public_spark_sql_path(live_manager, config, tmp_path):
+@pytest.fixture(scope="module")
+def spark(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("warehouse")
     pytest.importorskip("pyspark")
     if not os.environ.get("EFB_TEST_SPARK_DELTA"):
         pytest.skip("EFB_TEST_SPARK_DELTA enables the local Spark/Delta round trip")
@@ -165,30 +136,202 @@ def test_compound_reader_twice_through_public_spark_sql_path(live_manager, confi
 
     spark = (
         SparkSession.builder.master("local[2]").config("spark.ui.enabled", "false")
+        .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", "2").config("spark.sql.warehouse.dir", str(tmp_path))
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         .getOrCreate()
     )
     try:
-        reader = _KeysetReader(spark.createDataFrame([
-            ("2026-12-12T10:00:00Z", 420), ("2026-12-12T10:00:00Z", 421),
-        ], "updated_at string, order_id long"))
-        loaded = live_manager.load_configurations(
-            source_to_bronze_config_ids=[config],
-            features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
-        )
-        resolver = SourceReaderResolver({"keyset_reader": lambda: reader})
-        for version, order_id in enumerate((420, 421), start=1):
-            result, = run_bronze_group(
-                live_manager, live_manager.prepare_execution(loaded),
-                resolve_reader=resolver.resolve,
-            ).run_results
-            assert result.status == "SUCCEEDED", result.to_json()
-            assert result.manifest.published_rows == 1
-            checkpoint = live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config)
-            assert checkpoint.row_version == version
-            assert checkpoint.position.payload["key"]["order_id"] == order_id
-        assert [row.order_id for row in spark.table(config).orderBy("order_id").collect()] == [420, 421]
+        yield spark
     finally:
         spark.stop()
+
+
+def test_compound_reader_through_public_spark_sql_path(live_manager, config, spark):
+    class FixtureJdbc(JdbcReader):
+        def snapshot(self, table_name):
+            return spark.sql("""
+                SELECT timestamp '2026-12-12 10:00:00.123456' AS updated_at, id AS order_id
+                FROM range(420,422)
+            """)
+
+    reader = FixtureJdbc(spark, url="jdbc:test", username="user", password="fixture")
+    loaded = live_manager.load_configurations(
+        source_to_bronze_config_ids=[config],
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    resolver = SourceReaderResolver({"orders_jdbc": lambda: reader})
+    for version, order_id in enumerate((420, 421, 421), start=1):
+        result, = run_bronze_group(
+            live_manager, live_manager.prepare_execution(loaded), resolve_reader=resolver.resolve,
+        ).run_results
+        assert result.status == "SUCCEEDED", result.to_json()
+        assert result.manifest.published_rows == (0 if version == 3 else 1)
+        checkpoint = live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config)
+        assert checkpoint.row_version == version
+        assert checkpoint.position.payload["key"] == ["2026-12-12T10:00:00.123456+00:00", order_id]
+    assert spark.sql(f"SELECT count(*) = 2 AND count(DISTINCT order_id) = 2 FROM {config}").first()[0]
+
+
+def test_postgres_templates_through_entry_point(live_manager, spark, monkeypatch, tmp_path, caplog):
+    """Requires an isolated PostgreSQL fixture with CREATE TABLE privileges."""
+    from examples import ingest_postgresql_to_bronze as entry
+
+    url = os.environ.get("LOCAL_POSTGRES_JDBC_URL")
+    if not url or os.environ.get("EFB_TEST_POSTGRES") != "1":
+        pytest.skip("set EFB_TEST_POSTGRES=1 and LOCAL_POSTGRES_JDBC_URL for the PostgreSQL acceptance test")
+    monkeypatch.setenv("CONTROL_PLANE_CONNECTION_STRING", os.environ["EFB_TEST_CONTROL_SQL"])
+    monkeypatch.setenv("SQL_STATEMENTS_DIRECTORY", str(COMMON_SQL_STATEMENTS_DIRECTORY))
+    monkeypatch.setenv("CONTROL_PLANE_MODE", "DEV_LOCAL_SQL")
+    monkeypatch.setenv("VERBOSE", "true")
+    properties = {"user": os.environ["LOCAL_POSTGRES_JDBC_USERNAME"],
+                  "password": os.environ["LOCAL_POSTGRES_JDBC_PASSWORD"],
+                  "driver": "org.postgresql.Driver"}
+    prefix = f"orders_{uuid4().hex}"
+    source = f"public.{prefix}"
+    spark.sql("""
+        SELECT id AS order_id, timestamp '2026-01-01 00:00:00' AS updated_at
+        FROM range(1, 5, 2)
+    """).write.jdbc(url, source, properties=properties)
+    spark.sql("""
+        SELECT 9L AS event_id, timestamp '2026-01-01 00:00:00' AS changed_at
+    """).write.jdbc(url, f"{source}_events", properties=properties)
+    templates = {
+        "events": {"cursor_policy": "COMPOSITE", "cursor_columns": ["changed_at", "event_id"],
+                   "initial_value": ["2000-01-01T00:00:00Z", 0]},
+        "full": {},
+        "numeric": {"cursor_policy": "NUMERIC", "cursor_column": "order_id", "initial_value": 0},
+        "composite": {"cursor_policy": "COMPOSITE", "cursor_columns": ["updated_at", "order_id"],
+                      "initial_value": ["2000-01-01T00:00:00Z", 0], "batch_size": 1},
+        "ts": {"cursor_policy": "TIMESTAMP", "cursor_column": "updated_at",
+               "initial_value": "2000-01-01T00:00:00Z"},
+    }
+    for name, options in templates.items():
+        live_manager._sql.execute("""
+            INSERT metadata.source_to_bronze_config (
+                source_to_bronze_config_id, source_to_bronze_config_name, source_ref, source_reader,
+                read_mode, bronze_target, bronze_writer, reader_options_json
+            ) VALUES (:id, :id, :source, N'local_postgres_jdbc', :mode, :id, N'delta_event_log@1', :options)
+        """, {"id": f"{prefix}_{name}", "source": f"{source}_events" if name == "events" else source,
+               "mode": "INCREMENTAL" if options else "FULL",
+               "options": json.dumps(options)})
+
+    root = os.environ.get("EFB_TEST_STAGING_ROOT", str(tmp_path / "stage"))
+    caplog.set_level("INFO", logger="enterprise_fabric_framework.producer.staging")
+
+    def run(day, **expected):
+        class Clock:
+            @staticmethod
+            def now(tz):
+                return datetime(2026, 1, day, tzinfo=UTC)
+
+        monkeypatch.setattr(entry, "datetime", Clock)
+        outcome = entry.ingest_postgresql(
+            execution_group_id=None,
+            source_to_bronze_config_ids=[f"{prefix}_{key}" for key in expected],
+            features=BronzeFeatures(
+                schema_enabled=False, data_quality=False, reconciliation=False,
+                staging_root=root if day < 3 else None,
+            ),
+        )
+        assert outcome.status == "SUCCEEDED", outcome.to_json()
+        for result in outcome.run_results:
+            name = result.source_to_bronze_config_id.removeprefix(prefix + "_")
+            assert result.manifest.published_rows == expected[name]
+            row = live_manager._sql.fetch_one("""
+                SELECT staging_path, staging_delta_version, batch_ref
+                FROM control.source_to_bronze_run
+                WHERE pipeline_run_id = :run AND source_to_bronze_config_id = :id
+            """, {"run": outcome.pipeline_run_id, "id": result.source_to_bronze_config_id})
+            audit_key = f"run={outcome.pipeline_run_id} config={result.source_to_bronze_config_id} batch={row['batch_ref']}"
+            assert f"{audit_key} stage=PUBLISH_BRONZE status=SUCCEEDED published_rows={expected[name]}" in caplog.text
+            assert f"{audit_key} stage=RECORD_TABLE_RESULT status=SUCCEEDED outcome=SUCCEEDED" in caplog.text
+            if day < 3:
+                path = f"{root}/{result.source_to_bronze_config_id}/{outcome.pipeline_run_id}/"
+                assert row["staging_path"] == path and row["staging_delta_version"] == 0
+                assert f"status=SUCCEEDED path={path} staging_delta_version=0" in caplog.text
+                assert spark.read.format("delta").option("versionAsOf", 0).load(path).count() == expected[name]
+            else:
+                assert row["staging_path"] is None and row["staging_delta_version"] is None
+            checkpoint = live_manager.fetch_source_checkpoint(
+                source_to_bronze_config_id=result.source_to_bronze_config_id,
+            )
+            assert (checkpoint is None) == (name == "full")
+            if checkpoint:
+                assert checkpoint.position.schema_ref.startswith("cursor.")
+                assert checkpoint.row_version == day
+
+    run(1, events=1, full=2, ts=0, numeric=2, composite=1)
+    spark.sql("SELECT 5L AS order_id, timestamp '2026-01-03 00:00:00' AS updated_at").write.jdbc(
+        url, source, mode="append", properties=properties,
+    )
+    run(2, events=0, ts=2, numeric=1, composite=1)
+    run(3, ts=0, numeric=0, composite=1)
+    assert spark.sql(f"SELECT count(*) = 1 AND max(event_id) = 9 FROM {prefix}_events").first()[0]
+    for name in ("numeric", "composite"):
+        assert spark.sql(f"SELECT count(*) = 3 AND sum(order_id) = 9 FROM {prefix}_{name}").first()[0]
+
+
+def test_staging_evidence_is_required_and_replay_safe(live_manager, config):
+    root = "Files/_staging/source_to_bronze"
+    loaded = live_manager.load_configurations(
+        source_to_bronze_config_ids=[config],
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False, staging_root=root),
+    )
+    run = live_manager.prepare_execution(loaded).pipeline_run_id
+    identity = {"pipeline_run_id": run, "source_to_bronze_config_id": config}
+    live_manager.mark_bronze_run_running(**identity, requires_checkpoint=True)
+    pinned = live_manager.pin_read_plan(**identity, plan=ReadPlan(payload={"limit": 1}), expected_row_version=0)
+    candidate = CursorPosition(schema_ref="cursor.test_keyset@1", payload={"key": 1})
+    capture = dict(**identity, batch_ref=pinned.batch_ref, next_position=candidate)
+    with pytest.raises(Exception, match="Staging evidence"):
+        live_manager.record_captured_batch(**capture)
+    with pytest.raises(Exception, match="Staging evidence"):
+        live_manager.record_captured_batch(**capture, staging_path="Files/wrong/", staging_delta_version=0)
+    path = f"{root}/{config}/{run}/"
+    for _ in range(2):
+        live_manager.record_captured_batch(**capture, staging_path=path, staging_delta_version=0)
+    with pytest.raises(Exception, match="Conflicting captured batch replay"):
+        live_manager.record_captured_batch(**capture, staging_path=path, staging_delta_version=1)
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None
+
+
+def test_registered_selection_and_allocation_rollback(live_manager):
+    """Verify actual SQL membership, disabled records, and the registered configuration FK."""
+    prefix = "selection_" + uuid4().hex
+    daily, disabled_group = prefix + "_daily", prefix + "_off"
+    for name, enabled in [(daily, 1), (disabled_group, 0)]:
+        live_manager._sql.execute("""
+            INSERT metadata.execution_group(execution_group_id, execution_group_name, enabled)
+            VALUES (:id, :id, :enabled)
+        """, {"id": name, "enabled": enabled})
+    a, b, off = [prefix + suffix for suffix in ("_a", "_b", "_off")]
+    for config_id, group_id, enabled in [(a, daily, 1), (b, disabled_group, 1), (off, daily, 0)]:
+        live_manager._sql.execute("""
+            INSERT metadata.source_to_bronze_config (
+                source_to_bronze_config_id, source_to_bronze_config_name, execution_group_id, enabled,
+                source_ref, source_reader, read_mode, bronze_target, bronze_writer
+            ) VALUES (:id, :id, :group_id, :enabled, N'dbo.orders', N'crm_jdbc',
+                      N'FULL', :id, N'delta_event_log@1')
+        """, {"id": config_id, "group_id": group_id, "enabled": enabled})
+    features = BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False)
+
+    def load(group_id=None, ids=None):
+        return live_manager.load_configurations(group_id, source_to_bronze_config_ids=ids, features=features)
+
+    assert list(load(daily)) == [a]
+    assert list(load(daily, [a])) == [a]
+    for group_id, ids in [(daily, [b]), (disabled_group, None), (None, [off]), (None, [a, prefix])]:
+        with pytest.raises(LookupError):
+            load(group_id, ids)
+    loaded = load(ids=[b, a])
+    prepared = live_manager.prepare_execution(loaded)
+    assert [item.source_to_bronze_config_id for item in prepared.executions] == [b, a]
+    assert all(item.pipeline_run_id == prepared.pipeline_run_id for item in prepared.executions)
+    assert live_manager.prepare_execution(loaded).pipeline_run_id != prepared.pipeline_run_id
+    with pytest.raises(Exception, match="FK_bronze_source_config"):
+        live_manager.prepare_execution({a: loaded[a], prefix: loaded[b]}, fabric_pipeline_run_id=prefix)
+    assert live_manager._sql.fetch_one(
+        "SELECT pipeline_run_id FROM control.pipeline_run WHERE orchestrator_run_id = :id", {"id": prefix},
+    ) is None

@@ -1,7 +1,7 @@
 """Timestamp-based batch reads for JDBC and Delta Sharing tables."""
 
 from datetime import datetime, timedelta
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -9,19 +9,20 @@ from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadP
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 from enterprise_fabric_framework.utils.temporal import utc_timestamp
 
-from .reader import CapturedBatch, ReadCapabilities, SourceReader
+from .reader import CapturedBatch, DataFrame, ReadCapabilities, SourceReader, SourceReadResult
 
 _TIMESTAMP_CURSOR = "cursor.timestamp_watermark@1"
 
 
-class _WatermarkOptions(BaseModel):
+class _TimestampOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    watermark_column: str = Field(pattern=r"\S")
-    initial_watermark_utc: AwareDatetime
+    cursor_policy: Literal["TIMESTAMP"]
+    cursor_column: str = Field(pattern=r"\S")
+    initial_value: AwareDatetime
     lookback_seconds: int = Field(default=0, ge=0, strict=True)
 
-    @field_validator("initial_watermark_utc", mode="before")
+    @field_validator("initial_value", mode="before")
     @classmethod
     def parse_timestamp(cls, value: object) -> datetime:
         return utc_timestamp(value)
@@ -44,6 +45,12 @@ class _TimestampPlan(BaseModel):
         return self
 
 
+def filter_interval(frame: DataFrame, column: str, lower: object, upper: object) -> DataFrame:
+    if frame.schema[column].dataType.typeName() != "timestamp":
+        raise ValueError("TIMESTAMP requires a Spark timestamp column")
+    return frame.where((frame[column] >= lower) & (frame[column] < upper))
+
+
 class TimestampTableReader(SourceReader):
     """A table reader with full and timestamp-watermark batch reads."""
 
@@ -52,19 +59,18 @@ class TimestampTableReader(SourceReader):
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
     ) -> ReadCapabilities:
-        mode = config.read_mode.upper()
+        mode = config.read_mode
         if mode == "FULL":
             if config.reader_options:
                 raise ValueError("FULL does not accept reader options")
             self.validate_read(mode, table_name=config.source_ref, version=None)
             return ReadCapabilities(requires_checkpoint=False)
 
-        self._read_method_name(mode)
-        options = _WatermarkOptions.model_validate(config.reader_options)
+        options = _TimestampOptions.model_validate(config.reader_options)
         if schema_policy is not None:
-            schema_policy.validate_watermark_column(options.watermark_column)
+            schema_policy.validate_cursor_column(options.cursor_column)
         self.validate_read(
-            mode, table_name=config.source_ref, watermark_column=options.watermark_column,
+            "watermark", table_name=config.source_ref, watermark_column=options.cursor_column,
             lower_bound=None, upper_bound=None, version=None,
         )
         return ReadCapabilities(requires_checkpoint=True)
@@ -72,13 +78,13 @@ class TimestampTableReader(SourceReader):
     def plan_read(
         self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,
     ) -> ReadPlan:
-        if config.read_mode.upper() == "FULL":
+        if config.read_mode == "FULL":
             if position is not None:
                 raise ValueError("FULL does not use a checkpoint")
             plan = _TimestampPlan(source_version=self._source_version(config.source_ref))
         else:
-            options = _WatermarkOptions.model_validate(config.reader_options)
-            initial = options.initial_watermark_utc
+            options = _TimestampOptions.model_validate(config.reader_options)
+            initial = options.initial_value
             watermark = initial
             if position is not None:
                 if position.schema_ref != _TIMESTAMP_CURSOR:
@@ -101,30 +107,40 @@ class TimestampTableReader(SourceReader):
 
     def read_batch(self, config: SourceReadConfig, *, plan: ReadPlan) -> CapturedBatch:
         selection = _TimestampPlan.model_validate(plan.payload)
-        mode = config.read_mode.upper()
-        args = {"table_name": config.source_ref, "version": selection.source_version}
-        if mode == "FULL":
+        position = None
+        if config.read_mode == "FULL":
             if selection.lower_bound is not None:
                 raise ValueError("FULL does not accept timestamp bounds")
-            result = self.read(mode, **args)
-            return CapturedBatch(result.dataframe, source_row_count=result.evidence.source_row_count)
-
-        lower, upper = selection.lower_bound, selection.upper_bound
-        if lower is None or upper is None:
-            raise ValueError("WATERMARK requires pinned bounds")
-        options = _WatermarkOptions.model_validate(config.reader_options)
-        result = self.read(
-            mode, **args, watermark_column=options.watermark_column,
-            lower_bound=lower.isoformat(), upper_bound=upper.isoformat(),
-        )
-        return CapturedBatch(
-            result.dataframe,
-            next_position=CursorPosition(
+            result = self.read_full(config.source_ref, version=selection.source_version)
+        else:
+            lower, upper = selection.lower_bound, selection.upper_bound
+            if lower is None or upper is None:
+                raise ValueError("TIMESTAMP requires pinned bounds")
+            options = _TimestampOptions.model_validate(config.reader_options)
+            result = self.read_watermark(
+                config.source_ref, version=selection.source_version, watermark_column=options.cursor_column,
+                lower_bound=lower.isoformat(), upper_bound=upper.isoformat(),
+            )
+            position = CursorPosition(
                 schema_ref=_TIMESTAMP_CURSOR,
                 payload={"watermark": upper.isoformat(), "source_version": selection.source_version},
-            ),
-            source_row_count=result.evidence.source_row_count,
-        )
+            )
+
+        # Physical overrides can supply a source count. Plain Spark reads need no wrapper.
+        if isinstance(result, SourceReadResult):
+            return CapturedBatch(
+                result.dataframe, next_position=position, source_row_count=result.evidence.source_row_count,
+            )
+        return CapturedBatch(result, next_position=position)
+
+    def read_full(self, table_name: str, *, version: int | None):
+        raise NotImplementedError
+
+    def read_watermark(
+        self, table_name: str, *, watermark_column: str, lower_bound: object,
+        upper_bound: object, version: int | None,
+    ):
+        raise NotImplementedError
 
     def _source_version(self, table_name: str) -> int | None:
         return None

@@ -26,6 +26,7 @@ from enterprise_fabric_framework.producer.contracts import (
     PreparedExecutionGroup,
     ProducerRunResult,
     PinnedReadPlan,
+    ReadMode,
     ReadPlan,
 )
 from enterprise_fabric_framework.quality import FrozenQualityRule, QualityRunResult
@@ -65,7 +66,7 @@ class _ExecutionConfigurationRow(_SqlRow):
     bronze_writer: SqlText
     source_ref: SqlText = Field(validation_alias=AliasChoices("source_ref", "source_object_ref"))
     bronze_target: SqlText
-    read_mode: SqlText = Field(validation_alias=AliasChoices("read_mode", "capture_mode"))
+    read_mode: ReadMode
     schema_ref: SqlText | None = None
     schema_mode: SchemaMode | None = None
     schema_columns_json: SqlText | None = None
@@ -314,7 +315,15 @@ class BronzeControlPlaneManager(ABC):
     def record_captured_batch(
         self, *, pipeline_run_id: str, source_to_bronze_config_id: str,
         batch_ref: str, next_position: CursorPosition | None,
+        staging_path: str | None = None, staging_delta_version: int | None = None,
     ) -> None:
+        if (staging_path is None) != (staging_delta_version is None):
+            raise ValueError("staging path and version must be recorded together")
+        if staging_path is not None and (
+            not staging_path.strip() or len(staging_path) > 2048
+            or type(staging_delta_version) is not int or staging_delta_version < 0
+        ):
+            raise ValueError("invalid staging evidence")
         candidate = next_position.model_dump(mode="json") if next_position is not None else None
         if candidate is not None:
             CursorPosition.model_validate(candidate)
@@ -324,6 +333,8 @@ class BronzeControlPlaneManager(ABC):
                 "source_to_bronze_config_id": source_to_bronze_config_id,
                 "batch_ref": batch_ref,
                 "next_position": candidate,
+                "staging_path": staging_path,
+                "staging_delta_version": staging_delta_version,
             }),
         })
 

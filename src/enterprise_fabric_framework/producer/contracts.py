@@ -64,10 +64,22 @@ class CommitEvidenceStatus(StrEnum):
     UNAVAILABLE = "UNAVAILABLE"
 
 
-class SourceReadConfig(JsonContract):
+class _SourceFields(JsonContract):
     source_ref: str = Field(min_length=1, max_length=512, pattern=r"\S")
     read_mode: ReadMode
     reader_options: SourceOptions = Field(default_factory=dict)
+
+
+class SourceReadConfig(_SourceFields):
+    """Source settings passed to a reader without target or policy fields."""
+
+    def matches(self, spec: _SourceFields) -> bool:
+        # JSON distinguishes numeric options from booleans even when Python considers them equal.
+        return (
+            self.source_ref == spec.source_ref
+            and self.read_mode == spec.read_mode
+            and canonical_json(self.reader_options) == canonical_json(spec.reader_options)
+        )
 
 
 class CursorPosition(JsonContract):
@@ -114,16 +126,13 @@ class BronzeFeatures:
             raise ValueError("staging_root must be a credential-free storage path")
 
 
-class ProducerExecutionSpec(JsonContract):
+class ProducerExecutionSpec(_SourceFields):
     """Immutable source, target, policy and rule configuration for one table execution."""
 
     schema_version: Literal[1] = 1
     source_reader: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$")
     bronze_writer: CapabilityRef
-    source_ref: str = Field(min_length=1, pattern=r"\S")
-    bronze_target: str = Field(min_length=1, pattern=r"\S")
-    read_mode: ReadMode
-    reader_options: SourceOptions = Field(default_factory=dict)
+    bronze_target: str = Field(min_length=1, max_length=512, pattern=r"\S")
     features: BronzeFeatures = Field(default_factory=BronzeFeatures)
     schema_policy: FrozenSchemaPolicy | None = None
     quality_rules: tuple[FrozenQualityRule, ...] = ()
@@ -131,9 +140,7 @@ class ProducerExecutionSpec(JsonContract):
 
     @property
     def source_config(self) -> SourceReadConfig:
-        return SourceReadConfig(
-            source_ref=self.source_ref, read_mode=self.read_mode, reader_options=self.reader_options,
-        )
+        return SourceReadConfig.model_validate(self, from_attributes=True)
 
     @model_validator(mode="after")
     def validate_execution_spec(self) -> Self:
@@ -170,9 +177,26 @@ class PreparedExecutionGroup(JsonContract):
     execution_group_id: str | None = Field(default=None, min_length=1, max_length=128)
     pipeline_run_id: str = Field(min_length=1)
     executions: tuple[PreparedBronzeExecution, ...] = Field(min_length=1)
-    fabric_pipeline_run_id: str | None = Field(default=None, min_length=1, max_length=128)
-    fabric_operation_id: str | None = Field(default=None, min_length=1, max_length=128)
     orchestration_context: OrchestrationContext | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_fabric_ids(cls, value: object) -> object:
+        """Read version 1 groups that also serialized top-level Fabric IDs."""
+        if not isinstance(value, dict) or (
+            "fabric_pipeline_run_id" not in value and "fabric_operation_id" not in value
+        ):
+            return value
+        data = value.copy()
+        run_id = data.pop("fabric_pipeline_run_id", None)
+        step_run_id = data.pop("fabric_operation_id", None)
+        if run_id is not None or step_run_id is not None:
+            legacy = OrchestrationContext(orchestrator="fabric", run_id=run_id, step_run_id=step_run_id)
+            context = data.get("orchestration_context")
+            if context is not None and OrchestrationContext.model_validate(context) != legacy:
+                raise ValueError("conflicting Fabric IDs and orchestration context")
+            data["orchestration_context"] = legacy
+        return data
 
     @model_validator(mode="after")
     def validate_lineage(self) -> Self:
@@ -198,6 +222,8 @@ class SourceReadEvidence(JsonContract):
 
 
 class BronzeManifestResult(JsonContract):
+    model_config = ConfigDict(revalidate_instances="always")
+
     schema_version: Literal[1] = 1
     pipeline_run_id: str = Field(min_length=1)
     source_to_bronze_config_id: str = Field(min_length=1)

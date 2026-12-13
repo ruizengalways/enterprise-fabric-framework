@@ -52,11 +52,6 @@ class SourceReadResult:
 
 
 @dataclass(frozen=True, slots=True)
-class ReadCapabilities:
-    requires_checkpoint: bool
-
-
-@dataclass(frozen=True, slots=True)
 class CapturedBatch:
     dataframe: DataFrame
     next_position: CursorPosition | None = None
@@ -110,8 +105,8 @@ class SourceReader:
 
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
-    ) -> ReadCapabilities:
-        """Validate configuration without accessing the source."""
+    ) -> bool:
+        """Validate without source I/O and return whether this read requires a checkpoint."""
         raise NotImplementedError(f"{type(self).__name__} does not support managed batch reads")
 
     def plan_read(

@@ -1,4 +1,4 @@
-"""Finite JDBC key ranges. Only the upper key crosses from Spark to the driver."""
+"""Finite JDBC key ranges. Only key bounds and counts cross from Spark to the driver."""
 
 from typing import Any
 
@@ -78,13 +78,36 @@ def _spark_key(frame: DataFrame, columns: list[str]) -> Any:
         raise ValueError("cursor ID column must be integral")
     if len(columns) == 2 and not isinstance(frame.schema[columns[0]].dataType, TimestampType):
         raise ValueError("first composite column must be a timestamp")
-    return F.struct(*(frame[name].alias(f"k{i}") for i, name in enumerate(columns)))
+    # Validate in the query that consumes the key. A separate probe can race a source update.
+    missing = frame[columns[-1]].isNull()
+    if len(columns) == 2:
+        missing = missing | frame[columns[0]].isNull()
+    key = F.struct(*(frame[name].alias(f"k{i}") for i, name in enumerate(columns)))
+    return F.when(missing, F.raise_error("null JDBC cursor key")).otherwise(key)
 
 
 def _bound(values: tuple) -> Any:
     from pyspark.sql import functions as F
 
     return F.struct(*(F.lit(value).alias(f"k{i}") for i, value in enumerate(values)))
+
+
+def _range_summary(frame: DataFrame, key: Any, lower: tuple) -> tuple[tuple, int]:
+    """Return the greatest selected key and row count, retaining the lower bound on empty reads."""
+    from pyspark.sql import functions as F
+
+    maximum = F.max(key)
+    count = F.count("*")
+    if len(lower) == 2:
+        # Format on Spark so the Python driver's timezone cannot shift a timestamp.
+        if frame.sparkSession.conf.get("spark.sql.session.timeZone") != "UTC":
+            raise ValueError("COMPOSITE requires a UTC Spark session")
+        timestamp, identifier, rows = frame.select(
+            F.date_format(maximum.k0, "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'"), maximum.k1, count,
+        ).first()
+        return ((utc_timestamp(timestamp), identifier) if rows else lower), rows
+    identifier, rows = frame.select(maximum.k0, count).first()
+    return ((identifier,) if rows else lower), rows
 
 
 def plan_range(config: SourceReadConfig, position: CursorPosition | None, snapshot) -> ReadPlan:
@@ -103,31 +126,13 @@ def plan_range(config: SourceReadConfig, position: CursorPosition | None, snapsh
             raise ValueError("checkpoint precedes initial_value")
         lower = committed
 
-    from pyspark.sql import functions as F
-
     frame = snapshot(config.source_ref)
     columns = identity["columns"]
     key = _spark_key(frame, columns)
-    missing = frame[columns[-1]].isNull()
-    if composite:
-        missing = missing | frame[columns[0]].isNull()
-    if frame.where(missing).limit(1).count():
-        raise ValueError("null JDBC cursor key")
     candidates = frame.where(key > _bound(lower)).select(key.alias("cursor_key"))
     if "batch_size" in options:
         candidates = candidates.orderBy("cursor_key").limit(options["batch_size"])
-    maximum = F.max("cursor_key")
-    # Serialize timestamps in UTC on Spark, independent of the Python driver's local timezone.
-    if composite:
-        if frame.sparkSession.conf.get("spark.sql.session.timeZone") != "UTC":
-            raise ValueError("COMPOSITE requires a UTC Spark session")
-        row = candidates.select(
-            F.date_format(maximum.k0, "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'"), maximum.k1,
-        ).first()
-        upper = lower if row[1] is None else (utc_timestamp(row[0]), row[1])
-    else:
-        value = candidates.select(maximum.k0).first()[0]
-        upper = lower if value is None else (value,)
+    upper, _ = _range_summary(candidates, candidates["cursor_key"], lower)
     return ReadPlan(payload={**identity, "after": _encode(lower), "through": _encode(upper)})
 
 
@@ -144,9 +149,13 @@ def read_range(config: SourceReadConfig, plan: ReadPlan, snapshot) -> CapturedBa
     frame = snapshot(config.source_ref)
     key = _spark_key(frame, identity["columns"])
     selected = frame.where((key > _bound(lower)) & (key <= _bound(upper)))
+    # Cut the JDBC lineage before computing progress so later actions cannot re-read the source.
+    captured = selected.localCheckpoint(eager=True)
+    actual, rows = _range_summary(captured, _spark_key(captured, identity["columns"]), lower)
     return CapturedBatch(
-        selected,
+        captured,
+        source_row_count=rows,
         next_position=CursorPosition(
-            schema_ref=_schema_ref(composite), payload={**identity, "key": _encode(upper)},
+            schema_ref=_schema_ref(composite), payload={**identity, "key": _encode(actual)},
         ),
     )

@@ -6,7 +6,7 @@ configured JDBC, Delta Sharing, or SQL Server CDC sources and appends to Bronze 
 
 ## Start here
 
-1. Open the [PostgreSQL entry point](examples/ingest_postgresql_to_bronze.py) and read
+1. Open the [PostgreSQL entry point](examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py) and read
    `ingest_postgresql()` for the group flow, then `_ingest_table()` for the table stages.
 2. Run the PostgreSQL fixture using the local setup below.
 3. Use the [stage handoff guide](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#passing-one-table-execution-to-pipeline-activities)
@@ -14,6 +14,8 @@ configured JDBC, Delta Sharing, or SQL Server CDC sources and appends to Bronze 
 
 The [documentation index](docs/README.md) lists the current contracts. Coding agents also
 follow [AGENTS.md](AGENTS.md).
+
+For independent task examples, compare the [two PostgreSQL templates](examples/source_to_bronze/README.md).
 
 ## Local development with Docker Compose
 

@@ -1,7 +1,10 @@
 # Documentation index
 
-Start with the [explicit PostgreSQL entry point](../examples/ingest_postgresql_to_bronze.py).
+Start with the [explicit PostgreSQL entry point](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py).
 It runs Source-to-Bronze from configuration selection through the final table and group results.
+
+Compare the [two PostgreSQL templates](../examples/source_to_bronze/README.md). When adding a
+source, follow the [paired examples and shared backend requirements](architecture/SOURCE_TO_BRONZE_PIPELINE.md#paired-examples-and-shared-backend).
 
 ## Current Source-to-Bronze documentation
 

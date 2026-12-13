@@ -4,10 +4,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from examples import ingest_postgresql_to_bronze as launcher
+from examples.source_to_bronze.postgresql_single_activity import ingest_postgresql_to_bronze as launcher
 from enterprise_fabric_framework.orchestration import bronze
-from enterprise_fabric_framework.producer.contracts import BronzeFeatures
+from enterprise_fabric_framework.producer.contracts import BronzeFeatures, SourceReadConfig
 from enterprise_fabric_framework.producer.readers import JdbcReader
+from enterprise_fabric_framework.producer.writers import BronzeWriter
 from enterprise_fabric_framework.quality import QualityEvaluation, QualityRunResult
 from enterprise_fabric_framework.reconciliation import ReconciliationResult
 from enterprise_fabric_framework.schema import SchemaValidationResult
@@ -102,14 +103,62 @@ def test_evidence_order_and_stop_points(postgres_launcher, run_tables, failure, 
         assert blocked < evidence < failed
 
 
+@pytest.mark.parametrize("status,enabled,expected", [
+    ("FAILED", True, "FAILED"),
+    ("SKIPPED", True, "FAILED"),
+    ("WARNING", True, "SUCCEEDED_WITH_WARNINGS"),
+    ("PASSED", True, "SUCCEEDED"),
+    ("SKIPPED", False, "SUCCEEDED"),
+])
+def test_reconciliation_commit_gate(postgres_launcher, run_tables, status, enabled, expected):
+    manager, _, _ = postgres_launcher
+    execution = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=enabled),
+    )
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 1
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+        patch.object(bronze.DefaultReconciliationEvaluatorResolver, "resolve") as resolver,
+    ):
+        # A plugin can bypass normal construction with an unchecked copy.
+        result = ReconciliationResult(
+            pipeline_run_id="run-1", status=status, passed=status != "FAILED", rule_results=(),
+        )
+        resolver.return_value.evaluate.return_value = result.model_copy(update={"passed": True})
+        outcome = run_tables(execution)
+    table, = outcome.run_results
+    assert table.manifest.completion_state == "COMPLETE"
+    if enabled:
+        resolver.return_value.evaluate.assert_called_once_with(
+            run_id=execution.pipeline_run_id, input_rows=1, output_rows=1, rejected_rows=0,
+        )
+    else:
+        resolver.assert_not_called()
+    manager.record_bronze_manifest_result.assert_called_once()
+    assert table.status == expected
+    if expected == "FAILED":
+        assert outcome.status == "PARTIAL_FAILURE"
+        assert table.error.stage == "RECONCILE"
+        manager.commit_checkpoint.assert_not_called()
+    else:
+        assert outcome.status == expected
+        assert table.reconciliation.status == status
+        manager.commit_checkpoint.assert_called_once()
+
+
 def test_invalid_writer_blocks_whole_group(postgres_launcher, run_tables):
     manager, _, _ = postgres_launcher
     outcome = run_tables(postgres_execution("bad", bronze_writer="missing@1"), postgres_execution("ok"))
     assert [r.status for r in outcome.run_results] == ["FAILED", "DEFERRED"]
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
 
 
-def test_bound_components_reject_another_spec_before_claim(postgres_launcher):
+def test_bound_components_reject_another_spec_before_start(postgres_launcher):
     manager, _, spark = postgres_launcher
     configure_group(manager, postgres_execution("orders"))
     reader = JdbcReader(spark, url="jdbc:test", username="test", password="fixture")
@@ -119,7 +168,7 @@ def test_bound_components_reject_another_spec_before_claim(postgres_launcher):
     other = postgres_execution("orders", bronze_target="bronze.other")
     with pytest.raises(ValueError, match="configuration"):
         bronze.run_bronze_table(manager, other, components["orders"])
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
 
 
 def test_table_failure_does_not_block_peer(postgres_launcher, run_tables):
@@ -140,7 +189,7 @@ def test_table_failure_does_not_block_peer(postgres_launcher, run_tables):
         outcome = run_tables(first, second)
     assert outcome.status == "PARTIAL_FAILURE"
     assert [r.status for r in outcome.run_results] == ["FAILED", "SUCCEEDED"]
-    assert writers[1].write.call_args.args[0].target_table == "bronze.second"
+    assert writers[1].write.call_args.kwargs["target_table"] == "bronze.second"
     assert manager.record_bronze_run_result.call_count == 2
 
 
@@ -272,7 +321,7 @@ def test_audit_trail_uses_existing_counts_and_skips_disabled_steps(postgres_laun
     frame.count.assert_called_once()
     events = [r.getMessage() for r in caplog.records if "stage=" in r.getMessage()]
     assert all(re.search(r"utc=\S+Z run=(?:run-1|-) .*elapsed_ms=\d+", line) for line in events)
-    for stage in ("PREFLIGHT", "CLAIM", "PLAN_READ", "PIN_READ_PLAN", "READ_SOURCE", "RECORD_CAPTURED_BATCH",
+    for stage in ("PREFLIGHT", "START_TABLE", "PLAN_READ", "PIN_READ_PLAN", "READ_SOURCE", "RECORD_CAPTURED_BATCH",
                   "PREPARE_BATCH", "COUNT_SOURCE_ROWS", "PUBLISH_BRONZE", "RECORD_MANIFEST",
                   "RECORD_RECONCILIATION_RESULT", "RECORD_TABLE_RESULT", "RECORD_GROUP_RESULT"):
         assert [line.split("status=")[1].split()[0] for line in events if f"stage={stage} " in line] == [
@@ -339,7 +388,7 @@ def test_managed_physical_override_preserves_source_count(postgres_launcher, sha
         ).run_results
     assert result.status == "SUCCEEDED", result.to_json()
     assert result.source_read.selected_rows == result.manifest.published_rows == count
-    assert writer.return_value.write.call_args.args[0].dataframe is frame
+    assert writer.return_value.write.call_args.args[0] is frame
     frame.count.assert_not_called()
 
 
@@ -361,3 +410,184 @@ def test_last_known_count_on_failure(postgres_launcher, run_tables, count):
     assert result.error.stage == ("COUNT_SOURCE_ROWS" if count is None else "PUBLISH_BRONZE")
     assert result.source_read.selected_rows == count
     frame.count.assert_called_once()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bind_bronze_table_from_serialized_execution(postgres_launcher, enabled):
+    manager, _, spark = postgres_launcher
+    original = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=enabled, data_quality=enabled, reconciliation=enabled),
+    )
+    restored = type(original).from_json(original.to_json())
+    reader = JdbcReader(spark, url="jdbc:test", username="test", password="fixture")
+    resolve = Mock(return_value=reader)
+    evidence = Mock()
+    with patch.object(reader, "snapshot") as snapshot:
+        bound = bronze.bind_bronze_table(
+            restored, resolve_reader=resolve, commit_evidence_resolver=evidence,
+        )
+    resolve.assert_called_once_with(original.execution_spec.source_reader)
+    snapshot.assert_not_called()
+    manager.start_table.assert_not_called()
+    assert bound.reader is reader and bound.requires_checkpoint
+    assert bound.commit_evidence_resolver is evidence
+    assert (bound.schema_validator is not None) == enabled
+    assert (bound.quality_evaluator is not None) == enabled
+    assert (bound.reconciliation_evaluator is not None) == enabled
+    bound.validate_execution(original)
+    bound.source_config.reader_options["cursor_column"] = "other"
+    with pytest.raises(ValueError, match="different execution or configuration"):
+        bound.validate_execution(original)
+
+
+def test_child_binding_failure_matches_group_preflight(postgres_launcher, caplog):
+    manager, _, spark = postgres_launcher
+    table = postgres_execution("orders")
+    configure_group(manager, table)
+    group = manager.prepare_execution.return_value
+    parent_reader = JdbcReader(spark, url="jdbc:test", username="test", password="fixture")
+    _, failures = bronze.preflight_bronze_group(group, resolve_reader=lambda _: parent_reader)
+    assert not failures
+
+    resolve = Mock(side_effect=ValueError("private-connection"))
+    with pytest.raises(bronze.ProducerRuntimeError) as error:
+        bronze.bind_bronze_table(table, resolve_reader=resolve)
+    _, failures = bronze.preflight_bronze_group(group, resolve_reader=resolve)
+    assert error.value.as_contract() == failures["orders"]
+    assert error.value.code == "INVALID_SOURCE_PARAMETERS"
+    assert "private-connection" not in caplog.text
+    manager.start_table.assert_not_called()
+
+
+def test_staging_unsafe_id_uses_same_path_for_capture_and_recovery(postgres_launcher, run_tables):
+    from hashlib import sha256
+
+    from enterprise_fabric_framework.producer.staging import read_staged_batch
+
+    manager, _, _ = postgres_launcher
+    config_id = "../订单"
+    execution = postgres_execution(
+        config_id, source_ref="public.orders", bronze_target="bronze.orders",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False, staging_root="/stage"),
+    )
+    frame = Mock()
+    spark = frame.sparkSession
+    ref = "batch://" + "a" * 64
+    commit = Mock(version=0, userMetadata=ref)
+    spark.sql.return_value.first.return_value = commit
+    spark.sql.return_value.where.return_value.first.return_value = commit
+    staged = spark.read.format.return_value.option.return_value.load.return_value
+    staged.persist.return_value = staged
+    staged.count.return_value = 1
+    with (
+        patch.object(JdbcReader, "read_full", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+    ):
+        result, = run_tables(execution).run_results
+    assert result.status == "SUCCEEDED", result.to_json()
+    path = f"/stage/~{sha256(config_id.encode()).hexdigest()}/run-1/"
+    assert manager.record_captured_batch.call_args.kwargs["staging_path"] == path
+    assert read_staged_batch(
+        spark, execution, batch_ref=ref, staging_path=path, staging_delta_version=0,
+    ) is staged
+    frame.write.format.return_value.mode.return_value.option.return_value.save.assert_called_once_with(path)
+
+
+def test_custom_writer_receives_frame_and_named_options_once(postgres_launcher, run_tables):
+    manager, _, _ = postgres_launcher
+    manager.build_commit_metadata.return_value = "opaque marker"
+    table = postgres_execution(
+        "orders", features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 2
+    append = Mock()
+
+    class CustomWriter(BronzeWriter):
+        def write(self, df, *, target_table, user_metadata=None):
+            append(df, target_table, user_metadata)
+
+    with (
+        patch.object(JdbcReader, "read_full", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve", return_value=CustomWriter()),
+    ):
+        result, = run_tables(table).run_results
+    assert result.status == "SUCCEEDED", result.to_json()
+    append.assert_called_once_with(frame, "bronze.orders", "opaque marker")
+    manager.record_bronze_manifest_result.assert_called_once_with(table, result.manifest)
+
+
+def test_reader_reuses_only_the_validated_source_config(run_tables):
+    execution = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 1
+    with (
+        patch.object(JdbcReader, "validate_config", autospec=True, side_effect=JdbcReader.validate_config) as validate,
+        patch.object(JdbcReader, "plan_read", autospec=True, side_effect=JdbcReader.plan_read) as plan,
+        patch.object(JdbcReader, "read_batch", autospec=True, side_effect=JdbcReader.read_batch) as read,
+        patch.object(JdbcReader, "read_watermark", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+    ):
+        result, = run_tables(execution).run_results
+    assert result.status == "SUCCEEDED", result.to_json()
+    source = validate.call_args.args[1]
+    assert type(source) is SourceReadConfig
+    assert source.reader_options is not execution.execution_spec.reader_options
+    assert plan.call_args.args[1] is source
+    assert read.call_args.args[1] is source
+
+
+def test_binding_rejects_reader_option_changes():
+    execution = postgres_execution("orders", reader_options={"nested": {"limit": 1}})
+
+    def change_options(config, *, schema_policy):
+        config.reader_options["nested"]["limit"] = True
+        return False
+
+    reader = Mock()
+    reader.validate_config.side_effect = change_options
+    with pytest.raises(bronze.ProducerRuntimeError) as error:
+        bronze.bind_bronze_table(execution, resolve_reader=lambda _: reader)
+    assert error.value.code == "INVALID_SOURCE_PARAMETERS"
+    assert type(execution.execution_spec.reader_options["nested"]["limit"]) is int
+
+
+@pytest.mark.parametrize("stage", ["PLAN_READ", "READ_SOURCE"])
+def test_reader_cannot_change_validated_options_during_capture(postgres_launcher, run_tables, stage):
+    manager, _, _ = postgres_launcher
+    execution = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    method = "plan_read" if stage == "PLAN_READ" else "read_batch"
+    original = getattr(JdbcReader, method)
+
+    def mutate(reader, config, **kwargs):
+        result = original(reader, config, **kwargs)
+        config.reader_options["cursor_column"] = "other"
+        return result
+
+    frame = Mock()
+    frame.persist.return_value = frame
+    frame.count.return_value = 1
+    with (
+        patch.object(JdbcReader, method, mutate),
+        patch.object(JdbcReader, "read_watermark", return_value=frame),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writer,
+    ):
+        result, = run_tables(execution).run_results
+    assert result.status == "FAILED" and result.error.stage == stage
+    if stage == "PLAN_READ":
+        manager.pin_read_plan.assert_not_called()
+    manager.record_captured_batch.assert_not_called()
+    writer.return_value.write.assert_not_called()
+    manager.commit_checkpoint.assert_not_called()

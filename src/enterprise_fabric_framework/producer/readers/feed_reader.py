@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 
-from .reader import CapturedBatch, DataFrame, ReadCapabilities, SourceReader, SourceReaderError
+from .reader import CapturedBatch, DataFrame, SourceReader, SourceReaderError
 
 
 class _TokenOptions(BaseModel):
@@ -46,11 +46,11 @@ class TokenReader(SourceReader):
     ):
         self.fetch_page = fetch_page
 
-    def validate_config(self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None) -> ReadCapabilities:
+    def validate_config(self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None) -> bool:
         if config.read_mode != "INCREMENTAL" or not callable(self.fetch_page):
             raise ValueError("TOKEN requires INCREMENTAL and a bound page adapter")
         _TokenOptions.model_validate(config.reader_options)
-        return ReadCapabilities(requires_checkpoint=True)
+        return True
 
     def plan_read(self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime) -> ReadPlan:
         start = None
@@ -101,11 +101,11 @@ class VersionReader(SourceReader):
         self.bounds = bounds
         self.read_changes = read_changes
 
-    def validate_config(self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None) -> ReadCapabilities:
+    def validate_config(self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None) -> bool:
         if config.read_mode != "INCREMENTAL" or not callable(self.bounds) or not callable(self.read_changes):
             raise ValueError("VERSION requires INCREMENTAL and bound source adapters")
         _VersionOptions.model_validate(config.reader_options)
-        return ReadCapabilities(requires_checkpoint=True)
+        return True
 
     def plan_read(self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime) -> ReadPlan:
         first = _VersionOptions.model_validate(config.reader_options).first_version

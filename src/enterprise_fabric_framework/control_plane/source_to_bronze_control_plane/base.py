@@ -29,6 +29,7 @@ from enterprise_fabric_framework.producer.contracts import (
     ReadMode,
     ReadPlan,
 )
+from enterprise_fabric_framework.producer.staging import staging_suffix, validate_staging_evidence
 from enterprise_fabric_framework.quality import FrozenQualityRule, QualityRunResult
 from enterprise_fabric_framework.reconciliation import (
     FrozenReconciliationRule,
@@ -236,6 +237,37 @@ class BronzeControlPlaneManager(ABC):
             )
         return group
 
+    def load_prepared_execution(
+        self, pipeline_run_id: str, source_to_bronze_config_id: str,
+    ) -> PreparedBronzeExecution:
+        """Restore one frozen table execution without selecting metadata or starting work."""
+        core.validate_identifier(pipeline_run_id, "pipeline_run_id")
+        core.validate_identifier(source_to_bronze_config_id, "source_to_bronze_config_id")
+        row = self._sql.fetch_one(
+            self._statements["load_prepared_execution"],
+            {"pipeline_run_id": pipeline_run_id, "source_to_bronze_config_id": source_to_bronze_config_id},
+        )
+        key = f"{pipeline_run_id}/{source_to_bronze_config_id}"
+        if row is None:
+            raise LookupError(f"No prepared execution for {key}")
+        if (
+            row.get("pipeline_run_id") != pipeline_run_id
+            or row.get("source_to_bronze_config_id") != source_to_bronze_config_id
+        ):
+            raise RuntimeError(f"Prepared execution identity mismatch for {key}")
+        payload = row.get("execution_spec_json")
+        if not isinstance(payload, str):
+            raise ValueError(f"Missing or invalid execution_spec_json for {key}")
+        try:
+            spec = ProducerExecutionSpec.from_json(payload)
+        except ValueError:
+            raise ValueError(f"Invalid execution_spec_json for {key}") from None
+        return PreparedBronzeExecution(
+            pipeline_run_id=pipeline_run_id,
+            source_to_bronze_config_id=source_to_bronze_config_id,
+            execution_spec=spec,
+        )
+
     def write_list(self, statement: str, data: SqlParameters) -> Sequence[SqlCommand]:
         """Return ordered commands for a write and any related company writes.
 
@@ -263,18 +295,18 @@ class BronzeControlPlaneManager(ABC):
             }
         )
 
-    def mark_bronze_run_running(
+    def start_table(
         self, *, pipeline_run_id: str, source_to_bronze_config_id: str, requires_checkpoint: bool,
     ) -> None:
         """Transition a prepared table run to RUNNING exactly once."""
         self._sql.execute_fetch_all(
-            self._statements["mark_bronze_run_running"],
+            self._statements["start_table"],
             {
                 "pipeline_run_id": pipeline_run_id,
                 "source_to_bronze_config_id": source_to_bronze_config_id,
                 "requires_checkpoint": int(requires_checkpoint),
             },
-            validate=lambda rows: _validate_claim(rows, source_to_bronze_config_id),
+            validate=lambda rows: _validate_start(rows, pipeline_run_id, source_to_bronze_config_id),
         )
 
     def fetch_source_checkpoint(self, *, source_to_bronze_config_id: str) -> Checkpoint | None:
@@ -328,6 +360,7 @@ class BronzeControlPlaneManager(ABC):
         if candidate is not None:
             CursorPosition.model_validate(candidate)
         self._write("record_captured_batch", {
+            "staging_suffix": staging_suffix(pipeline_run_id, source_to_bronze_config_id),
             "payload_json": canonical_json({
                 "pipeline_run_id": pipeline_run_id,
                 "source_to_bronze_config_id": source_to_bronze_config_id,
@@ -337,6 +370,24 @@ class BronzeControlPlaneManager(ABC):
                 "staging_delta_version": staging_delta_version,
             }),
         })
+
+    def load_staging_evidence(
+        self, execution: PreparedBronzeExecution, *, batch_ref: str,
+    ) -> tuple[str, int]:
+        """Load the recorded staging path and version for one captured batch."""
+        identity = {
+            "pipeline_run_id": execution.pipeline_run_id,
+            "source_to_bronze_config_id": execution.source_to_bronze_config_id,
+            "batch_ref": batch_ref,
+        }
+        row = self._sql.fetch_one(self._statements["load_staging_evidence"], identity)
+        if row is None:
+            raise LookupError("No staged capture for the requested execution and batch")
+        if any(row.get(key) != value for key, value in identity.items()):
+            raise RuntimeError("Staging evidence belongs to another execution or batch")
+        if row.get("staging_root") != execution.execution_spec.features.staging_root:
+            raise RuntimeError("Staging root differs from the frozen configuration")
+        return validate_staging_evidence(execution, row.get("staging_path"), row.get("staging_delta_version"))
 
     def commit_checkpoint(
         self, *, pipeline_run_id: str, source_to_bronze_config_id: str, batch_ref: str,
@@ -360,6 +411,67 @@ class BronzeControlPlaneManager(ABC):
             },
             validate=validate,
         )
+
+    def _stage_payload(
+        self, operation: str, execution: PreparedBronzeExecution, batch_ref: str, running: bool,
+    ) -> dict[str, Any] | None:
+        """A missing result is distinct from a missing or mismatched capture."""
+        identity = dict(pipeline_run_id=execution.pipeline_run_id,
+                        source_to_bronze_config_id=execution.source_to_bronze_config_id)
+        key = {**identity, "batch_ref": batch_ref}
+        row = self._sql.fetch_one(self._statements[operation], key)
+        if row is None or any(row.get(k) != value for k, value in key.items()):
+            raise LookupError("No matching captured batch for " + operation)
+        if running and row["status"] != "RUNNING":
+            raise RuntimeError("Table execution is no longer running")
+        if row["result_json"] is None:
+            return None
+        raw = row["result_json"]
+        if not isinstance(raw, str):
+            raise ValueError("Expected a JSON string for " + operation)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or any(payload.get(k) != value for k, value in identity.items()):
+            raise ValueError("Stage evidence belongs to another execution")
+        return payload
+
+    def load_schema_result(
+        self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
+    ) -> SchemaValidationResult | None:
+        data = self._stage_payload("load_schema_result", execution, batch_ref, running)
+        if data is None:
+            return None
+        result = SchemaValidationResult.model_validate(data)
+        policy = execution.execution_spec.schema_policy
+        if policy is None or result.schema_ref != policy.schema_ref:
+            raise ValueError("Schema result differs from the frozen policy")
+        return result
+
+    def load_quality_result(
+        self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
+    ) -> QualityRunResult | None:
+        data = self._stage_payload("load_quality_result", execution, batch_ref, running)
+        return QualityRunResult.model_validate(data) if data is not None else None
+
+    def load_bronze_manifest(
+        self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
+    ) -> BronzeManifestResult | None:
+        data = self._stage_payload("load_bronze_manifest", execution, batch_ref, running)
+        if data is None:
+            return None
+        result = BronzeManifestResult.model_validate(data)
+        if result.batch_ref != batch_ref or result.bronze_target != execution.execution_spec.bronze_target:
+            raise ValueError("Manifest belongs to another batch or target")
+        return result
+
+    def load_reconciliation_result(
+        self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
+    ) -> ReconciliationResult | None:
+        data = self._stage_payload("load_reconciliation_result", execution, batch_ref, running)
+        if data is None:
+            return None
+        if data.pop("batch_ref", None) != batch_ref:
+            raise ValueError("Reconciliation belongs to another batch")
+        return ReconciliationResult.model_validate(data)
 
     def record_schema_result(self, result: SchemaValidationResult) -> None:
         self._write("record_schema_result", {"payload_json": result.to_json()})
@@ -388,17 +500,50 @@ class BronzeControlPlaneManager(ABC):
     def record_bronze_run_result(self, result: ProducerRunResult) -> None:
         self._write("record_bronze_run_result", {"payload_json": result.to_json()})
 
+    def load_table_results(self, pipeline_run_id: str) -> tuple[ProducerRunResult, ...]:
+        """Read every prepared table's terminal result in configuration ID order."""
+        core.validate_identifier(pipeline_run_id, "pipeline_run_id")
+        rows = self._sql.fetch_all(
+            self._statements["load_table_results"], {"pipeline_run_id": pipeline_run_id},
+        )
+        if not rows:
+            raise LookupError(f"No prepared tables for {pipeline_run_id}")
+        results: dict[str, ProducerRunResult] = {}
+        for row in rows:
+            config_id = core.validate_identifier(row.get("source_to_bronze_config_id"), "configuration ID")
+            key = f"{pipeline_run_id}/{config_id}"
+            if row.get("pipeline_run_id") != pipeline_run_id or config_id in results:
+                raise RuntimeError(f"Unexpected or duplicate table execution {key}")
+            payload = row.get("result_json")
+            if not isinstance(payload, str):
+                raise RuntimeError(f"Missing terminal result for {key} ({row.get('status')})")
+            try:
+                result = ProducerRunResult.from_json(payload)
+            except ValueError:
+                raise ValueError(f"Invalid terminal result for {key}") from None
+            if (
+                result.pipeline_run_id != pipeline_run_id
+                or result.source_to_bronze_config_id != config_id
+                or result.status != row.get("status")
+            ):
+                raise RuntimeError(f"Terminal result does not match execution {key}")
+            results[config_id] = result
+        return tuple(results[key] for key in sorted(results))
+
     def record_execution_group_result(self, result: ExecutionGroupResult) -> None:
-        self._write("record_execution_group_result", {"payload_json": result.to_json()})
+        """Persist a stable aggregate after SQL checks the complete set of terminal rows."""
+        ordered = sorted(result.run_results, key=lambda table: table.source_to_bronze_config_id)
+        aggregate = result.model_copy(update={"run_results": tuple(ordered)})
+        self._write("record_execution_group_result", {"payload_json": aggregate.to_json()})
 
 
-def _validate_claim(rows: tuple[dict[str, object], ...], config_id: str) -> None:
+def _validate_start(rows: tuple[dict[str, object], ...], run_id: str, config_id: str) -> None:
     if len(rows) != 1:
-        raise RuntimeError("control plane must return one claim result")
-    if rows[0].get("claim_status") == "ALREADY_CLAIMED":
-        raise core.BronzeRunAlreadyClaimedError(f"Table execution {config_id!r} is not PREPARED")
-    if rows[0].get("claim_status") != "CLAIMED":
-        raise RuntimeError("control plane returned an invalid claim status")
+        raise RuntimeError("control plane must return one table start result")
+    if rows[0].get("start_status") == "ALREADY_STARTED":
+        raise core.BronzeTableAlreadyStartedError(f"Table execution {run_id}/{config_id} is not PREPARED")
+    if rows[0].get("start_status") != "STARTED":
+        raise RuntimeError("control plane returned an invalid table start status")
 
 
 def _execution_spec(

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from enterprise_fabric_framework.producer.contracts import ProducerExecutionSpec
+from enterprise_fabric_framework.producer.contracts import OrchestrationContext, ProducerExecutionSpec
 from tests.helpers import NO_CHECKS, execution, sql_manager
 
 
@@ -37,12 +37,24 @@ def test_prepare_freezes_changed_parameters_and_does_not_reload():
 @pytest.mark.parametrize("config", [
     {}, {"orders": {}}, {" ": execution().execution_spec},
     {"orders": execution(source_reader="unknown").execution_spec},
-    {"orders": execution(source_ref="x"*513).execution_spec},
-    {"orders": execution(bronze_target="x"*513).execution_spec},
+    {"orders": execution().execution_spec.model_dump() | {"source_ref": "x" * 513}},
+    {"orders": execution().execution_spec.model_dump() | {"bronze_target": "x" * 513}},
     {"orders": execution().execution_spec.model_dump() | {"password": "invalid"}},
 ])
 def test_invalid_explicit_parameters_fail_before_allocation(config):
     manager = sql_manager()
     with patch.object(manager._sql, "execute_fetch_all") as allocate, pytest.raises(ValueError):
         manager.prepare_execution(config, source_reader_names={"crm_jdbc"})
+    allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("lineage", [
+    {"fabric_pipeline_run_id": " "},
+    {"fabric_operation_id": "x" * 129},
+    {"fabric_operation_id": "step", "orchestration_context": OrchestrationContext(orchestrator="fabric")},
+])
+def test_invalid_or_mixed_lineage_fails_before_allocation(lineage):
+    manager = sql_manager()
+    with patch.object(manager._sql, "execute_fetch_all") as allocate, pytest.raises(ValueError):
+        manager.prepare_execution({"orders": execution().execution_spec}, **lineage)
     allocate.assert_not_called()

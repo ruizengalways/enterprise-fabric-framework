@@ -9,7 +9,7 @@ from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadP
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 from enterprise_fabric_framework.utils.temporal import utc_timestamp
 
-from .reader import CapturedBatch, DataFrame, ReadCapabilities, SourceReader, SourceReadResult
+from .reader import CapturedBatch, DataFrame, SourceReader, SourceReadResult
 
 _TIMESTAMP_CURSOR = "cursor.timestamp_watermark@1"
 
@@ -58,13 +58,13 @@ class TimestampTableReader(SourceReader):
 
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
-    ) -> ReadCapabilities:
+    ) -> bool:
         mode = config.read_mode
         if mode == "FULL":
             if config.reader_options:
                 raise ValueError("FULL does not accept reader options")
             self.validate_read(mode, table_name=config.source_ref, version=None)
-            return ReadCapabilities(requires_checkpoint=False)
+            return False
 
         options = _TimestampOptions.model_validate(config.reader_options)
         if schema_policy is not None:
@@ -73,7 +73,7 @@ class TimestampTableReader(SourceReader):
             "watermark", table_name=config.source_ref, watermark_column=options.cursor_column,
             lower_bound=None, upper_bound=None, version=None,
         )
-        return ReadCapabilities(requires_checkpoint=True)
+        return True
 
     def plan_read(
         self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,

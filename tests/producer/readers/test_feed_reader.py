@@ -54,7 +54,7 @@ def empty_frame():
 def test_unbound_or_invalid_feeds_fail_preflight(reader, options):
     result, manager = run_feed(reader, options)
     assert result.error.stage == "VALIDATE_CAPABILITIES"
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
 
 
 def test_token_only_advances_on_complete_batch():

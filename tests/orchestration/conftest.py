@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from examples import ingest_postgresql_to_bronze as launcher
+from examples.source_to_bronze.postgresql_single_activity import ingest_postgresql_to_bronze as launcher
 from enterprise_fabric_framework.control_plane import BronzeControlPlaneManager
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.sql_statements import (
     COMMON_SQL_STATEMENTS_DIRECTORY,

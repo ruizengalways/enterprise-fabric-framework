@@ -6,7 +6,7 @@ from typing import Literal, Self
 from pydantic import model_validator
 
 from enterprise_fabric_framework.consumer.delivery import PreparedSilverExecutionGroup
-from enterprise_fabric_framework.contracts import JsonContract
+from enterprise_fabric_framework.contracts import JsonContract, canonical_json
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.core import (
     validate_identifier,
     validate_selection,
@@ -41,6 +41,23 @@ class PipelineRequest(JsonContract):
 class PipelineResult(JsonContract):
     bronze: ExecutionGroupResult | None = None
     silver_preparation: PreparedSilverExecutionGroup | None = None
+
+    def summary_json(self) -> str:
+        """Project Bronze routing keys and outcomes for operators, keeping Silver preparation intact."""
+        document = self.model_dump(mode="json", exclude={"bronze"})
+        group = self.bronze
+        document["bronze"] = None
+        if group is not None:
+            tables = []
+            for result in group.run_results:
+                table = result.model_dump(mode="json", include={"source_to_bronze_config_id", "status"})
+                if result.error is not None:
+                    table["error"] = result.error.model_dump(mode="json", include={"stage", "code", "retryable"})
+                tables.append(table)
+            document["bronze"] = {
+                "pipeline_run_id": group.pipeline_run_id, "status": group.status, "tables": tables,
+            }
+        return canonical_json(document)
 
 
 def run_parent(

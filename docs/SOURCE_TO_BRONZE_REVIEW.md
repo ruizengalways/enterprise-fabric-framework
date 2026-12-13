@@ -2,11 +2,60 @@
 
 审查日期为 2026-12-12。初次审查基于当时的工作区。后续验证记录见各项，尚未进行平台验收。行号用于定位审查时的实现，后续以函数名为准。
 
-**从第 01 项开始，每次完成一项就勾选并附上 PR 或验收记录。** 当前下一步为 **03.5 简化 ReadCapabilities**。
-第 02 项包含单会话可选 staging，第 01–06 项交付三段式部署，
-第 07 项用复合游标验证扩展性，第 08 项只在需要跨 Spark 会话拆表时推进。
+**第 08 项 PostgreSQL 双模板已通过本地验收。** 下一步 06.1 等待真实工作区，保留原编号。
+每项先通过公开入口复现，再修复并附验收记录。只勾选已验证的工作。
+
+| 顺序 | 任务 | 验收重点 |
+|---|---|---|
+| 1 | 01.4 对账与提交资格（P0） | 入口和 SQL 都能拒绝矛盾证据 |
+| 2 | 04.1–04.4 三段式交接与汇总（P0） | 子任务恢复冻结配置，缺表或终态不符时无法写成功 |
+| 3 | 04.5 staging 身份与版本（P1） | 登记和恢复都能识别错批 |
+| 4 | 03.5–03.9、03.12–03.13 类型与依赖核查 | 先核对调用方及证据大小，再决定删减范围。03.10–03.11 按需触发 |
+| 5 | 02.8、07、05 本地验收 | 四项全开、源端变化、重复启动和串行恢复均有验证记录 |
+| 6 | 08 PostgreSQL 双模板 | 本地 Docker 验证单入口和独立 Activity |
+| 7 | 06 平台验收 | 工作区就绪后验证调度、凭证、存储和故障恢复 |
+
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
 实现时只更新对应的[规范文档](README.md)，未决契约只记入 [OPEN.md](decisions/OPEN.md)。
+
+## 复审 · 2026-12-13
+
+通过通用入口、PostgreSQL 示例和 SQL Server manager 新增 19 个回归用例，修复前均能复现问题。
+
+| 复审范围 | 复现与修复 |
+|---|---|
+| 01、02 冻结配置 | reader 在计划或读取阶段修改嵌套选项后仍能继续。两个入口均在保存计划和写 staging 前复核配置。 |
+| 04、05 启动与重入 | 重复启动时，预检失败可能覆盖运行中的表。SQL 拒绝此类写入，并核对启动参数与冻结读取模式。 |
+| 01.4 增量提交 | 键比较或截断可能误认其他执行或批次，已启用的 Schema 或 DQ 证据缺失也能推进 checkpoint。SQL 收紧身份和提交资格校验。 |
+| 04 全量终态 | 错配的读取证据、清单、对账结果或被忽略的告警可能写成成功。SQL 对照执行记录和已保存的阶段结果校验终态。 |
+
+**本地验证**　隔离 Docker 环境使用 PostgreSQL、SQL Server 和 Spark/Delta，完整套件 **485 项及 4 个子测试通过**
+（122.49 秒）。Ruff 和本次修改的两个运行入口的 mypy 检查通过。默认全量 mypy 仍有 5 条依赖诊断，
+涉及本地缺少 `notebookutils` 以及 `delta_sharing`、`msal_extensions.persistence` 缺少类型信息。
+使用 `--ignore-missing-imports` 检查 `src` 和 `examples` 的 82 个文件通过。
+
+自定义 SQL 配置需同步[控制面规范](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#table-completion)列出的四份脚本。
+复审时的下一步为 06.1。后续明确了本地独立 Activity 需求，见第 08 项。
+
+## 阶段审计 · 2026-12-12 · 基线 `536fc7f`（历史记录）
+
+**单会话 PostgreSQL 主流程基本达标。** 01、01B、02 和 03.1–03.4 已有本地验证。
+独立 Task 恢复和完整汇总仍待第 04 项。平台串行化前提与保留的 SQL 一致性检查见第 05 项。
+
+隔离 Docker 环境使用 PostgreSQL、SQL Server 控制库和 Spark/Delta，完整套件 **362 项通过**
+（67.71 秒，无排除模块）。另外三项手工异常验证均复现问题，尚未纳入回归套件。
+
+| 验证路径 | 实际观察 | 修复与验收 |
+|---|---|---|
+| 公开 runner 注入矛盾插件结果，另用真实 SQL 验证提交 | `status=FAILED, passed=True` 时组成功，提交调用 1 次。独立 SQL 测试中 `row_version` 从 0 升至 1 | 01.4 |
+| 通过 manager 准备两张表，仅提交一份构造的成功结果 | SQL 将组写为 `SUCCEEDED`，两张表仍为 `RUNNING`、`PREPARED` | 04.3 |
+| 通过 manager 首次登记同一根目录下其他执行的路径 | 冻结根目录为 `/tmp/stage`，SQL 接受了 `/tmp/stage/another/other/` 和版本 42 | 04.5 |
+
+后两项直接构造错误交接输入。当前 PostgreSQL 示例正常路径会遍历所有表并验证 staging 提交，
+跨任务时仍需独立检查外部输入。第 07 项的源端并发变化属于代码审查发现的风险，尚未实测。
+真实 API、版本源、SQL Server CDC、Delta Sharing 和平台工作区的验证范围见 01B、06。
+
+**进度纠正**　撤销 03.10–03.13 的误勾。前两项按需求引入，后两项缺少依赖分析和量化记录。
 
 ## 原始需求与判断标准
 
@@ -42,8 +91,24 @@ PostgreSQL 示例中会阻止追加，在通用入口中可能发生在追加之
   改动前通用路径的 6 个顺序用例均失败，PostgreSQL 路径通过。
 - [x] 01.2 移除 `ProducerRuntime` 类及其 `run()`。公开
   [run_bronze_table](../src/enterprise_fabric_framework/orchestration/bronze.py#L170)，调用方保存表终态。
-- [x] 01.3 [PostgreSQL 示例](../examples/ingest_postgresql_to_bronze.py#L162)和通用入口
+- [x] 01.3 [PostgreSQL 示例](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L165)和通用入口
   复用 preflight、各阶段函数、错误分类与结果构造，保留可读的调用顺序和相邻的 SQL 写入。
+
+- [x] 01.4 修复对账失败仍能推进 checkpoint 的问题。见[提交资格规范](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#control-bronze-reconciliation-result)。
+
+**2026-12-13 本地验收**　修复前，新增的[两条公开入口测试](../tests/orchestration/test_runtime_builder.py)
+和 [SQL Server 提交测试](../tests/control_plane/test_checkpoint_sql_server.py)共 15 项，7 项复现误放行。
+修复后 15 项全部通过。矛盾结果和违规跳过均保留完整 manifest，表为 `FAILED`，组为
+`PARTIAL_FAILURE`，入口没有调用提交。独立 SQL 测试确认拒绝后版本保持 1、游标不变。
+正常通过、非阻断告警和显式关闭对账均可提交。[结果模型测试](../tests/reconciliation/test_evaluation.py)
+覆盖四种状态的 JSON 往返、矛盾标志和跳过时携带规则的情况。
+隔离 Docker（PostgreSQL、SQL Server、Spark/Delta）完整套件 377 项通过（88.28 秒，无跳过）。
+随后加入的 2 项模型测试随专项回归通过（30 项、4 个子测试）。Ruff 和改动生产模块的 mypy 检查通过。
+平台验收仍见 06。
+
+**可读性复核**　保留示例与通用入口的显式阶段顺序。
+[组级预检分支](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L142)已注明预检失败表标记为 `FAILED`，
+同组其余表推迟执行（`DEFERRED`）。
 
 ### 已完成的接口迁移
 
@@ -112,9 +177,9 @@ TOKEN、VERSION 需要部署方绑定回调。LSN 和 Delta Sharing 本轮只测
 
 ## 02 · 显式控制可选步骤、staging 位置和生产日志（P1，收益高，成本中）
 
-**原问题**　[入口](../examples/ingest_postgresql_to_bronze.py#L105) 在 SQL 健康检查前
-调用了[启动 Spark 的函数 L302–329](../examples/ingest_postgresql_to_bronze.py#L302)。
-第 01 项已显式展示 [DQ 阻断](../examples/ingest_postgresql_to_bronze.py#L237)，并区分检查和写证据的阶段。
+**原问题**　[入口](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L105) 在 SQL 健康检查前
+调用了[启动 Spark 的函数](../src/enterprise_fabric_framework/orchestration/postgresql.py)。
+第 01 项已显式展示 [DQ 阻断](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L278)，并区分检查和写证据的阶段。
 表终态与组终态写入在单表异常处理之外，写失败会中断当前循环或汇总。
 
 - [x] 02.1 先校验选择、检查 SQL、加载配置，再绑定 Spark 和 reader。让组级 preflight 失败分支直接可见。
@@ -131,7 +196,7 @@ TOKEN、VERSION 需要部署方绑定回调。LSN 和 Delta Sharing 本轮只测
 
 **已有能力**　[BronzeFeatures L91–97](../src/enterprise_fabric_framework/producer/contracts.py#L91)
 已有前三个开关。[配置加载 L149–167](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/base.py#L149)
-可跳过禁用模块的查询。[环境变量 L294–299](../examples/ingest_postgresql_to_bronze.py#L294)
+可跳过禁用模块的查询。[环境变量](../src/enterprise_fabric_framework/orchestration/postgresql.py)
 和 [CLI](../examples/run_postgresql_pipeline.py) 已有入口。下表为父入口支持的 pipeline 参数。
 
 | 参数 | 默认值 | 行为 |
@@ -188,7 +253,7 @@ Docker 已实测，Fabric 和 Databricks 待平台验证。上面的 JSON 用于
   按 `<staging_root>/<config_id>/<pipeline_run_id>/` 为每表生成独立目录，安全处理路径段。
   对已存在的批次禁止盲目覆盖，先核实关联证据。写入失败或无法确认版本时不登记候选位置、不发布。
 - [x] 02.6 在同一 Spark 会话实现可选 staging。成功后登记批次、实际路径和版本，
-  后续校验与发布使用该版本。第 08 项再将这些调用拆到不同会话。
+  后续校验与发布使用该版本。跨会话交接见第 08 项。
 - [x] 02.7 通过公开入口参数化覆盖 16 种开关组合。检查禁用组件没有多余查询、初始化或计算，
   两表路径互不覆盖，同一配置的不同 Run 分开存放，缺失路径和写入失败均在预期阶段停止。
 - [x] 02.7a 在本地 Docker 通过公开入口启用 staging。以 `orders` 和 `pipeline-001` 为例，
@@ -209,6 +274,18 @@ SQL 拒绝缺失或冲突的 staging 证据，接受完全相同的重放。
 以真实生成的配置 ID 和 Run ID 在 Docker 命名卷中写入 staging。新建 Spark 容器重新挂载同一卷，
 按 SQL 中的路径和版本 0 检查 `_delta_log`、提交元数据中的 batch_ref 和两条 FULL 记录。
 没有使用工作区现有数据卷，仓库内没有新增 staging 文件。仍需平台验收和部署侧清理策略。
+
+- [x] 02.8 通过 [PostgreSQL 公开父入口](../tests/control_plane/test_checkpoint_sql_server.py#L260)在真实
+  Spark/Delta 和 SQL Server 中同时开启 staging、schema、DQ、对账。复现命令见[本地验收](operations/FABRIC_UAT.md#local-tests)。
+
+  **2026-12-13 本地验收**　两批均按执行键回读冻结配置、SQL 终态、阶段证据及对应 staging 版本 0。
+  首批严格 schema、必填规则和行数对账通过，manifest 记录发布 2 行，checkpoint 提交键 2、版本 1。
+  次批新增键 3 的空标签行，schema 通过，DQ 记录 1 行失败并阻断发布。无 manifest 或对账记录，
+  Bronze 的 Delta 版本和两条记录不变，checkpoint 未前移。首次建表提交引用为 `UNAVAILABLE`，
+  通过 Delta history 独立核对版本，提交标记匹配仍见 06.3。
+  隔离 Docker 完整套件 449 项及 4 个子测试通过（94.50 秒，无跳过），Ruff 和 Git 差异检查通过。
+  当前仅验收 PostgreSQL，[Delta Sharing 示例](../examples/ingest_delta_sharing.py#L72)仍缺同等 staging 参数入口。
+  下一步为 07.1，平台验收仍见 06。
 
 ### 每表输出与审计
 
@@ -330,7 +407,7 @@ return outcome
 
 ### 从 ProducerRunResult 判断改动范围
 
-保留 [`_ingest_table() -> ProducerRunResult`](../examples/ingest_postgresql_to_bronze.py#L166)。
+保留 [`_ingest_table() -> ProducerRunResult`](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L165)。
 增加一个可选字段通常无需修改函数返回标注。实际成本在于同一字段要经过多少次构造、转换和持久化。
 例如，[表结果](../src/enterprise_fabric_framework/producer/contracts.py#L221)包含各阶段证据，
 [组结果](../src/enterprise_fabric_framework/producer/contracts.py#L246)又包含所有表结果。
@@ -369,7 +446,7 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
 - [x] 03.1 managed reader 直接调用物理读取方法并返回 `CapturedBatch`，保留源端提供的行数。
   01B 的直接调用对带行数的子类返回值处理有误。本轮在 [TimestampTableReader](../src/enterprise_fabric_framework/producer/readers/timestamp_table_reader.py)
   修复。普通 Spark 帧直接返回到批次，只有子类显式提供读取结果时才提取行数。独立脚本保留 `read(mode)`。
-- [x] 03.2 将[示例中的计数更新](../examples/ingest_postgresql_to_bronze.py#L226)和
+- [x] 03.2 将[示例中的计数更新](../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py#L287)和
   [通用入口的同类更新](../src/enterprise_fabric_framework/orchestration/bronze.py#L215)收拢到结果构造处。
   用局部变量保留最后已知行数，避免反复 `model_copy()`。验证 DQ 阻断或发布失败时仍有已取得的计数，零行与未知行数可区分。
   由 [build_run_result](../src/enterprise_fabric_framework/producer/runtime.py) 最后一次构造执行证据。
@@ -402,35 +479,92 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
 
 以下类型已被调用方引用。每次只改一组接口，先查包级导出、部署插件和测试，再同步修改实现与调用方。
 
-- [ ] 03.5 [ReadCapabilities](../src/enterprise_fabric_framework/producer/readers/reader.py#L54)
-  仅返回 `requires_checkpoint`。改为具名变量接收 `bool`，同步 timestamp、CDC、自定义测试 reader 与 preflight。
-  验证 FULL 跳过 checkpoint，增量模式仍读取和提交。
-- [ ] 03.6 [DeltaCommitEvidence](../src/enterprise_fabric_framework/producer/writers/commit_evidence.py#L17)
-  仅携带版本。让 resolver 直接返回 `int`，同步发布函数，保留版本 0、未请求和无法取得证据三种情况的区分。
-- [ ] 03.7 将 [BronzeWriteRequest](../src/enterprise_fabric_framework/producer/writers/base.py#L17)
-  简化为 `writer.write(df, target_table=..., user_metadata=...)`。核对自定义 writer 与测试。
-  确认没有外部依赖后再删除只转发请求的 `write_bronze()`。
-- [ ] 03.8 消除 [SourceReadConfig](../src/enterprise_fabric_framework/producer/contracts.py#L66)
-  与 [ProducerExecutionSpec.source_config](../src/enterprise_fabric_framework/producer/contracts.py#L125)
-  的重复字段和重复构造。若改为嵌套 `source`，同步核对[分配 SQL 的 JSON 路径](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/allocate_execution_group.sql#L24)
-  和已冻结配置的读取，确保 reader 只依赖源配置。
-- [ ] 03.9 将 [PreparedExecutionGroup](../src/enterprise_fabric_framework/producer/contracts.py#L159)
-  内重复的 Fabric ID 归并到 `OrchestrationContext`。核查[兼容转换和分配载荷](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/core.py#L97)，
-  保证两种平台的运行标识均可回查。
+- [x] 03.5 移除 `ReadCapabilities` 和包级导出，[reader 校验](architecture/SOURCE_TO_BRONZE_PIPELINE.md#reader-interface)
+  直接返回是否需要 checkpoint。同步 JDBC、Delta Sharing 共用的时间戳实现、JDBC 键集、SQL Server CDC、
+  TOKEN、VERSION 和单表绑定逻辑。
+
+  **2026-12-13 本地验收**　改动前 [公开组入口](../tests/orchestration/test_producer.py)新增的 5 项测试均失败。
+  迁移后，混合组仅为增量表查询和提交 checkpoint。模式不符、整数、空值和字符串均在整组启动前被拒绝。
+  reader、组入口和预检专项 120 项通过。Ruff 和 7 个改动生产模块的 mypy 检查通过。
+  隔离 Docker 完整套件 419 项及 4 个子测试通过（87.84 秒，无跳过）。
+  仓库外的自定义 reader 需同步升级，平台验证仍见 06。
+
+- [x] 03.6 移除 `DeltaCommitEvidence` 和包级导出，[提交证据 resolver](architecture/SOURCE_TO_BRONZE_PIPELINE.md#bronze-commit-evidence)
+  直接返回 Delta 版本号。仓库内仅 Spark 实现、发布函数和测试依赖该包装。
+
+  **2026-12-13 本地验收**　[公开组入口](../tests/producer/test_runtime.py)和
+  [resolver](../tests/producer/writers/test_bronze_writer_resolver.py)专项 10 项，迁移前 8 项失败，迁移后全部通过。
+  版本 0 和 9 均保留提交引用。未请求、查询异常或返回无效版本时核对 manifest 状态、空引用及单次追加。
+  无匹配和多条匹配均拒绝关联。仓库外自定义 resolver 需同步升级，首次建表的历史匹配仍按 06.3 验证。
+  隔离 Docker 完整套件 425 项及 4 个子测试通过（90.69 秒，无跳过），Ruff 和 3 个改动生产模块的 mypy 检查通过。
+
+- [x] 03.7 [Bronze writer](architecture/SOURCE_TO_BRONZE_PIPELINE.md#bronze-writer-interface)
+  直接接收 DataFrame 和具名参数。移除 `BronzeWriteRequest`、`write_bronze()` 及其包级导出。
+
+  **2026-12-13 本地验收**　核查本地项目和 GitHub 账号下可见仓库的默认分支，未发现外部转发函数调用或自定义实现。
+  [两条公开入口](../tests/orchestration/test_runtime_builder.py)、[显式发布](../tests/producer/test_explicit_runtime_inputs.py)
+  与[内置 writer](../tests/producer/writers/test_bronze_writer_resolver.py)专项 7 项迁移前均失败，迁移后全部通过。
+  自定义 writer 只收到一次调用，目标表和提交标记保持原值。未纳入检索的部署代码需按接口说明同步迁移。
+  隔离 Docker 完整套件 427 项及 4 个子测试通过（88.24 秒，无跳过），Ruff 和 3 个改动生产模块的 mypy 检查通过。
+
+- [x] 03.8 [源配置和执行规格](../src/enterprise_fabric_framework/producer/contracts.py#L67)共用源字段定义。
+  每次绑定提取一份独立的 [SourceReadConfig](architecture/SOURCE_TO_BRONZE_PIPELINE.md#reader-interface)，
+  预检、计划和读取复用。源和目标引用的 512 字符限制在构造执行规格时校验。
+
+  **2026-12-13 本地验收**　[两条公开入口](../tests/orchestration/test_runtime_builder.py)先复现重复构造，
+  修复后均通过。预检期间将嵌套数字 1 改为布尔值 true、绑定后改写游标列均被拒绝。
+  保留版本 1 扁平 JSON 和[分配 SQL 路径](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/allocate_execution_group.sql#L24)。
+  [SQL Server 回读](../tests/control_plane/test_checkpoint_sql_server.py)核对分配列、冻结参数和元数据变更前后的执行配置。
+  隔离 Docker 完整套件 430 项及 4 个子测试通过（86.05 秒，无跳过），Ruff 和 4 个改动模块的 mypy 检查通过。
+
+- [x] 03.9 [PreparedExecutionGroup](../src/enterprise_fabric_framework/producer/contracts.py#L173)
+  统一通过 [OrchestrationContext](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#prepared-execution-contract)
+  表达外部运行标识。[分配载荷](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/core.py#L137)
+  仍为自定义 SQL 提供旧键。直接读取组上两个 Fabric 属性的调用方需改读上下文。
+
+  **2026-12-13 本地验收**　[公开准备入口](../tests/orchestration/test_configuration_preflight.py)先复现 6 项组 JSON 重复字段。
+  修复后专项 11 项通过，覆盖旧 JSON 读取、冲突拒绝、[分配前参数校验](../tests/examples/test_prepared_configuration.py)
+  及 [SQL Server 回查](../tests/control_plane/test_checkpoint_sql_server.py)。使用 Fabric 和 Databricks 的模拟运行标识均能查回对应 Run。
+  隔离 Docker 完整套件 437 项及 4 个子测试通过（87.40 秒，无跳过），Ruff 和两个改动生产模块的 mypy 检查通过。
+  03.10–03.11 暂无触发需求，下一步为 03.12。真实平台验证仍见 06。
 
 ### 第三批 · 按实际扩展需求调整持久化契约
 
-- [x] 03.10 首次需要返回动态指标时，在表结果增加可选、有大小限制的 `metrics`。
+- [ ] 03.10 首次需要返回动态指标时，在表结果增加可选、有大小限制的 `metrics`。
   保留现有 `result.manifest`、`result.quality` 等访问方式。用 `staging_duration_ms` 和
   `source_size_bytes` 验证新增指标无需修改组模型或 SQL 列。重放复用首次保存的指标，避免重新计时改变载荷哈希。
-- [x] 03.11 新增带参数的 DQ 或对账规则时，沿 [FrozenQualityRule](../src/enterprise_fabric_framework/quality/rules.py#L24)
+- [ ] 03.11 新增带参数的 DQ 或对账规则时，沿 [FrozenQualityRule](../src/enterprise_fabric_framework/quality/rules.py#L24)
   和 [SQL 规则投影](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/load_quality_rules.sql#L1)
   核对改动范围。首次引入 `parameters_json` 需要配套 metadata、查询和冻结配置测试。
   后续例如调整取值范围的上下限，应只涉及规则配置与具体插件校验。
-- [x] 03.12 核查 [ReconciliationEvidence](../src/enterprise_fabric_framework/reconciliation/evidence.py#L24)
-  的输入输出引用是否有插件依赖，再评估改用具名计数参数。保留 manifest 身份检查和行数非负校验。
-- [x] 03.13 对照表、组、父入口的实际消费者，量化重复证据的 JSON 大小，核对 `evidence_refs` 的使用。
-  仅在可按执行键取回完整证据且旧结果可读取、可重放后，精简重复的组级输出。
+- [x] 03.12 [对账 evaluator 和规则](components/reconciliation.md#contracts)改用具名行数参数，移除
+  `ReconciliationEvidence`。批次与提交引用保留在 manifest 上。
+
+  **2026-12-13 本地验收**　检索本地项目和 GitHub 账号可检索仓库默认分支，未发现依赖输入输出引用的插件。
+  检索范围外的自定义插件需同步升级。[两条公开入口](../tests/orchestration/test_runtime_builder.py)
+  迁移前 8 项启用对账的参数断言失败，迁移后专项 19 项通过，含[错误 manifest 拦截](../tests/producer/test_explicit_runtime_inputs.py)
+  和[规则与组合 evaluator 的非负校验](../tests/reconciliation/test_evaluation.py)。
+  隔离 Docker 完整套件 446 项及 4 个子测试通过（89.80 秒，无跳过），Ruff 和 5 个改动生产模块的 mypy 检查通过。
+  下一步为 03.13，平台验证仍见 06。
+
+- [x] 03.13 [父入口](architecture/SOURCE_TO_BRONZE_PIPELINE.md#compact-parent-output)提供可选组摘要。
+  Notebook 和测试读取完整 `run_results`，父入口路由使用组状态和 Run ID。SQL 汇总核对每表完整 JSON 和哈希，
+  保留默认输出和持久化格式。`evidence_refs` 汇集源读取、manifest、对账引用，未发现独立业务读取方，
+  但[修改引用会使 SQL 汇总失败](../tests/control_plane/test_checkpoint_sql_server.py)，保留该字段。
+
+  **2026-12-13 本地验收**　[CLI](../tests/orchestration/test_parent_pipeline.py)新增参数用例先失败后通过。
+  [PostgreSQL 三轮](../tests/control_plane/test_checkpoint_sql_server.py)关闭 schema、DQ、对账，前两轮开启 staging。
+  从 SQL 取回完整表和组结果，按规范化 JSON 的 UTF-8 字节数测量，父入口仅含 Bronze，12 个表结果的引用列表均为空。
+
+  | 表数 | 各表合计 | 完整组 | 完整父入口 | 父入口摘要 |
+  |---|---:|---:|---:|---:|
+  | 5 | 7010 | 7134 | 7190 | 654 |
+  | 4 | 5770 | 5893 | 5949 | 555 |
+  | 3 | 4264 | 4386 | 4442 | 454 |
+
+  按摘要的 Run ID 加载整组，再按配置 ID 核对每张表。版本 1 完整父结果可读回并重放，摘要不用于重放。
+  03.4 已退役的字段和历史无序载荷仍按原限制处理。隔离 Docker 完整套件 448 项及 4 个子测试通过
+  （88.90 秒，无跳过），Ruff 和两个改动模块的 mypy 通过。下一步为 02.8 四项全开，平台验证仍见 06。
 
 **验收**　可从 `validate_config → plan_read → read_batch` 直接追到具体读取方法。
 用一项临时计时、一项 reader 参数和一项提交必需字段分别演练。前两项只改负责的组件，
@@ -438,22 +572,67 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
 
 ## 04 · 补齐三段式部署的交接与汇总（P0，收益很高，成本中）
 
-**代码发现**　[分配 SQL L17–31](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/allocate_execution_group.sql#L17)
-已保存冻结的 `execution_spec_json`。[Manager L265–381](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/base.py#L265)
-具备阶段写入方法，缺少按执行键恢复配置和收集表终态的公开接口。
-[组模型 L246–262](../src/enterprise_fabric_framework/producer/contracts.py#L246) 和
-[组结果 SQL L16–35](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/record_execution_group_result.sql#L16)
-未比对完整预期集合。准备 A、B、C 后只收到 A、B 时，可能错误汇总成功。
+**原问题**　[分配 SQL](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/allocate_execution_group.sql)
+已保存冻结配置和预期表集合，原汇总仅检查传入的结果。首次写入错误成功结果后，修正的载荷还会触发重放哈希冲突。
 
-- [ ] 04.1 增加 `load_prepared_execution(run_id, config_id)`，复用现有模型重建冻结 execution。
+- [x] 04.1 增加 [load_prepared_execution](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#restore-a-prepared-table-execution)，复用现有模型重建冻结 execution。
   小规模也可传 `PreparedBronzeExecution.to_json()`。子任务不可重新选择当前 metadata 或分配新 Run。
-- [ ] 04.2 从现有组 preflight 中提取单表组件绑定逻辑，供子任务在本地重建 reader 和 Spark 组件。
+
+  **2026-12-13 本地验收**　[SQL Server 集成测试](../tests/control_plane/test_checkpoint_sql_server.py)
+  先复现公开 manager 缺少读取接口。修改同一配置的源和目标、准备第二个 Run、停用配置后，
+  独立 manager 按键读回两份原始 execution，序列化内容分别一致，读取后仍能正常首次启动。
+  [自定义 SQL profile 测试](../tests/control_plane/test_sql_bronze_manager.py)验证参数绑定、
+  冻结策略与规则、错误身份及无效 JSON。专项 9 项通过。
+  隔离 Docker（PostgreSQL、SQL Server、Spark/Delta）完整套件 388 项及 4 个子测试通过
+  （78.55 秒，无跳过）。Ruff、manager 的 mypy 检查通过，wheel 包含新增 SQL 文件。
+  部署自定义 profile 需同步增加该操作。平台验收仍见 06。
+
+- [x] 04.2 从组 preflight 提取 [bind_bronze_table](../src/enterprise_fabric_framework/orchestration/bronze.py)，供子任务在本地重建 reader 和 Spark 组件。
   组级检查仍须在任何表启动前完成。
-- [ ] 04.3 增加 `load_table_results(run_id)`，同时取得预期配置集合。组写入前核对 SQL 已准备集合、
-  已持久化终态及传入结果，按稳定顺序聚合，保证相同结果可重放。
-- [ ] 04.4 更新 common 和部署自定义 SQL profile、manager 测试及公开入口集成测试。
-- [ ] 04.5 核对 SQL 读取接口能恢复冻结的开关和根路径。启用 staging 时，按 Run/config/batch
-  回查第 02 项登记的实际路径和版本。日志用于排障，持久化证据用于核实批次，不能从控制台文本推断提交成功。
+
+  **2026-12-13 本地验收**　[公开接口测试](../tests/orchestration/test_runtime_builder.py)
+  先复现 3 项缺少绑定接口的失败。提取后编排测试 149 项通过，覆盖冻结 JSON、开关、子任务绑定失败和整组阻断。
+  [跨会话测试](../tests/control_plane/test_checkpoint_sql_server.py)通过父任务组预检后，用独立 manager
+  和同一 Spark 应用的新会话恢复配置并绑定组件。从 PostgreSQL 读取 2 行，完成 schema、DQ、对账，
+  追加至预建 Delta 表，核对版本 1、表终态写入和 checkpoint 版本 1。
+  首次追加自动建表的单独试跑未能通过 `userMetadata` 匹配提交，manifest 的版本为空，
+  提交证据为 `UNAVAILABLE`。06.3 仍需分别验证首次建表和后续追加，独立平台任务尚未验收。
+  隔离 Docker 完整套件 392 项及 4 个子测试通过（80.02 秒，无跳过），Ruff 和编排模块 mypy 通过。
+
+- [x] 04.3 增加 [load_table_results](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#group-finalization)
+  和 [finalize_bronze_group](architecture/SOURCE_TO_BRONZE_PIPELINE.md#passing-one-table-execution-to-pipeline-activities)，按 Run ID 收集终态，校验后稳定汇总。
+
+  **2026-12-13 本地验收**　[SQL Server 两表回归](../tests/control_plane/test_checkpoint_sql_server.py)
+  修复前复现 `RUNNING`、`PREPARED` 两表仅提交一份成功结果仍被接受。修复后缺失、额外、重复、
+  未完成、内容或组状态不符均被拒绝，组仍为 `PREPARED`，结果和哈希为空。补齐失败和推迟表的终态后，
+  逆序提交与按键汇总可重放。PostgreSQL 子任务追加后、落表终态前汇总被拒，补写终态后两次汇总，
+  Delta 仍为 2 行，checkpoint 版本仍为 1。SQL Server 集成模块 15 项通过。
+  隔离 Docker 完整套件 399 项及 4 个子测试通过（77.08 秒，无跳过），Ruff 和改动生产模块 mypy 通过。
+  平台验收仍见 06。
+
+- [x] 04.4 验证 common 与自定义 SQL profile 的三段式交接，补齐 manager 与公开入口测试。
+
+  **2026-12-13 本地验收**　[manager 测试](../tests/control_plane/test_sql_bronze_manager.py)
+  验证缺少任一交接操作时拒绝加载，按自定义语句读取乱序终态并写入有告警的组结果。
+  [集成测试](../tests/control_plane/test_checkpoint_sql_server.py)使用 common 和临时自定义 profile，
+  分别由三个 manager 完成准备、跨会话表执行与汇总。自定义查询调整参数及投影顺序，增加公司字段。
+  额外审计命令失败后，组结果和审计记录一起回滚。重试并重放后，每表仅一条匹配组哈希的审计记录。
+  隔离 Docker 完整套件 404 项及 4 个子测试通过（90.35 秒，无跳过）。补充告警用例及强化审计断言后，
+  重跑其余模块 388 项及 4 个子测试、自定义 profile 集成 2 项，均通过。Ruff 检查通过。
+  仓库没有实际部署的公司 profile，外部 SQL 和平台验收仍按 [UAT](operations/FABRIC_UAT.md) 与 06 跟进。
+
+- [x] 04.5 按执行键和批次核实 [staging 登记证据](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#staging-evidence)，
+  支持在新会话[只读恢复指定版本](architecture/SOURCE_TO_BRONZE_PIPELINE.md#reopen-a-captured-staging-batch)。
+
+  **2026-12-13 本地验收**　[SQL Server 测试](../tests/control_plane/test_checkpoint_sql_server.py)
+  修复前分别复现错路径和版本 42 被接受。修复后两者及大小写、尾部空格、过长批次引用均被拒绝。
+  正确证据可重放，回查时可识别被篡改的路径或版本。[两条入口](../tests/orchestration/test_runtime_builder.py)
+  验证含路径分隔符和中文的配置 ID 使用相同哈希目录。
+  PostgreSQL 公开入口完成后修改源表，再向首次 FULL 的 staging 追加另一批次。新 Spark 会话恢复冻结开关和根路径，
+  拒绝错批，按登记版本 0 读回原 2 行。最新 staging 为 3 行，Bronze 仍为 2 行。
+  隔离 Docker 完整套件 414 项及 4 个子测试通过（87.53 秒，无跳过），Ruff 和改动生产模块 mypy 通过。
+  wheel 已含登记和回查 SQL。自定义 profile 需同步升级，实际平台权限及版本保留仍见 06。
+  独立任务的本地验证见第 08 项。
 
 **验收**　准备后修改 metadata 不影响本次执行。表 C 被取消、缺失、仍在 RUNNING 或结果不一致时，
 汇总明确报告对应执行键，禁止写成功。重跑汇总不触发业务读取或追加。
@@ -465,14 +644,27 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
 
 | 现有机制及证据 | 解决的问题 | 建议 |
 |---|---|---|
-| [PREPARED → RUNNING](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/mark_bronze_run_running.sql#L9) | 同一 Run/config 只能启动一次，冻结 requires_checkpoint。不同 Run 仍可分别启动 | 保留状态，改为条件 UPDATE 和行数检查。对外可简化为 start_table |
+| [PREPARED → RUNNING](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/start_table.sql#L8) | 同一 Run/config 只能启动一次，冻结 requires_checkpoint。不同 Run 仍可分别启动 | 已改为条件 UPDATE 和行数检查，公开接口为 start_table |
 | [checkpoint row_version](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/commit_checkpoint.sql#L10) | 旧执行即使稍后串行恢复，也不能覆盖新进度。相同已提交批次重放直接成功 | 保留版本检查，manager 从 checkpoint 提取版本，首次按 0 处理 |
 | [短事务锁](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/record_bronze_manifest_result.sql#L16) 和 [提交回滚](../src/enterprise_fabric_framework/control_plane/sql_executor.py#L126) | 保护证据检查、写入与审计，或 checkpoint 更新与提交标志的原子性 | 保留短事务，逐条评估锁提示，避免跨 Spark 操作持锁 |
 
-- [ ] 05.1 简化启动接口和诊断名称，同步两条入口、manager、SQL profile 和重复启动测试。
-  若重命名 claimed_at，同步 DDL 及已有数据库迁移。
-- [ ] 05.2 用[现有提交测试 L85–123](../tests/control_plane/test_checkpoint_sql_server.py#L85)
-  验证同批重放、版本冲突和提交资格。补串行场景，A 读取版本 7 后中断，B 提交为 8，A 再提交须被拒绝。
+- [x] 05.1 两条入口统一使用 [start_table](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#starting-a-table)。
+  保留 `claimed_at`，无需 DDL 迁移。外部调用方和自定义 SQL profile 需按迁移说明同步更新。
+
+  **2026-12-13 本地验收**　[默认与自定义 SQL profile](../tests/control_plane/test_checkpoint_sql_server.py#L133)
+  的两个用例先复现接口缺失，迁移后专项 15 项通过。并发启动仅一次成功，重复启动不改写时间、
+  checkpoint 要求和已有终态。缺失执行键单独报错。两条入口均记录重复启动诊断且不写覆盖性失败结果。
+  隔离 Docker 完整套件 464 项及 4 个子测试通过（122.47 秒，无跳过），Ruff、6 个生产文件的 mypy
+  和 Git 差异检查通过。下一步为 05.2，平台串行调度验证仍见 06。
+
+- [x] 05.2 [串行恢复测试](../tests/control_plane/test_checkpoint_sql_server.py#L209)验证 A 读取版本 7 后中断，
+  B 读取同一版本并提交版本 8，A 经新建 manager 恢复时收到 `CheckpointVersionConflictError`。
+
+  **2026-12-13 本地验收**　默认和自定义 SQL profile 均通过。重放 B 的同批提交成功，
+  换成 A 的批次引用则拒绝。每次核对版本 8、游标 ID 9、所属 Run、更新时间及 A、B 提交标志均未改变。
+  [提交专项](operations/FABRIC_UAT.md#serial-checkpoint-recovery)共 9 项通过，覆盖首次提交竞争及发布、对账资格。
+  隔离 Docker 完整套件 466 项及 4 个子测试通过（122.98 秒，无跳过），Ruff 和 Git 差异检查通过。
+  现有提交逻辑无需调整。下一步为 06.1，尚未在目标平台部署或验证调度行为。
 
 **验收**　重复启动不写覆盖性的失败终态。相同证据可重放，冲突内容被拒绝。未完成发布或对账未通过
 不得推进 checkpoint。无需 worker、租约、心跳或自动接管。
@@ -525,39 +717,79 @@ watermark 专属字段移入 reader 配置。第 07 项继续用复合游标验�
 和[进度 DDL L168–177](../init/control_plane/002_source_to_bronze_control.sql#L168) 已支持 reader 自定义计划和有界 JSON。
 01B 已用实际 JDBC 模板替换测试专用 reader，第二张表已通过。以下保留完整扩展验收范围。
 
-- [ ] 07.1 复用 01B 的 JDBC 复合游标模板，通过另一份 PostgreSQL metadata 指定源表、目标表、
-  有序游标列和初始位置。核对 schema_ref、UTC 精度、非空键和稳定排序。同一连接不增加 factory。
-- [ ] 07.2 使用 Spark 按 `updated_at > t OR (updated_at = t AND order_id > id)` 过滤，
-  固定本批上界。对实际选中数据取最大复合键，空批保留合法候选位置。验证数据与游标来自同一快照。
-- [ ] 07.3 通过公开路径覆盖相同时间戳、多行批次、首次为空、第三轮为空、错误游标格式、时区精度、
-  源表变化和 checkpoint 失败。按 SQL checkpoint 与实际 Bronze Delta 结果验收。
+**源端条件**　[JDBC 读取约束](architecture/SOURCE_TO_BRONZE_PIPELINE.md#batch-reader-templates)
+说明稳定可见性要求。07.2 核对实际捕获的数据与进度。捕获前删除的数据和落后于已提交键的迟到记录仍可能丢失。
+
+- [x] 07.1 [第二张 PostgreSQL 表](../tests/control_plane/test_checkpoint_sql_server.py#L359)复用
+  `local_postgres_jdbc` 和 `COMPOSITE`，通过 metadata 指定独立的源、目标和 `changed_at, event_id`。
+  无需新增 factory 或修改运行时。
+
+  **2026-12-13 本地验收**　原 events 样本只有一条整秒记录。改用乱序数据和两行批次，
+  核对 SQL 固定计划、`cursor.composite@1` 的源及列顺序、已提交位置和 Spark 读取的 Bronze 行。
+  初始位置从 +11:00 转为 UTC，排除同一微秒的 ID 7。首批包含 9、12，次批包含 15 和下一微秒的 1，
+  第三批为空且保留原键。两项[空键测试](../tests/control_plane/test_checkpoint_sql_server.py#L495)
+  分别验证空时间戳和空 ID 在计划阶段失败，无发布或 checkpoint。
+  专项 3 项通过，隔离 Docker 完整套件 451 项及 4 个子测试通过（96.16 秒，无跳过），Ruff 和 Git 差异检查通过。
+  本次批内源数据稳定，计划后修改源表的风险留给 07.2，平台验证仍见 06。
+
+- [x] 07.2 [JDBC 范围读取](../src/enterprise_fabric_framework/producer/readers/jdbc_keyset.py#L139)
+  在计划下界和上界之间用 Spark 固定实际批次，从同一份数据取得行数和最大键，空批沿用下界。
+
+  **2026-12-13 本地验收**　[PostgreSQL 公开入口](../tests/control_plane/test_checkpoint_sql_server.py#L523)
+  5 个场景分别先失败再通过。计划上界为 2，删除边界行后，复合键和数值键均只提交到 1。
+  把 2 移到 4、读取返回后再删除 1，staging 和 Bronze 流程仍发布 1。删除整个范围后提交初始位置。
+  计划后改为空键在读取阶段失败，无发布或 checkpoint。核对 SQL 计划、候选位置、checkpoint 和实际 Delta 行。
+  隔离 Docker 完整套件 456 项及 4 个子测试通过（114.06 秒，无跳过），Ruff、JDBC 模块 mypy 和 Git 差异检查通过。
+  下一步为 07.3。Spark 本地检查点依赖执行器存储，实际平台资源与故障恢复仍待 06 验证。
+
+- [x] 07.3 通过 PostgreSQL 公开入口补齐[初始游标错误](../tests/control_plane/test_checkpoint_sql_server.py#L615)和
+  [首次空批及后续失败](../tests/control_plane/test_checkpoint_sql_server.py#L638)。同时间戳、多行批次、
+  第三轮空批、时区精度和源表变化见 07.1–07.2。
+
+  **2026-12-13 本地验收**　初始元组缺项、无时区和布尔 ID 均在预检失败。首次空表发布 0 行，
+  SQL 保存初始键并提交版本 1。已存游标缺时区时，计划失败，Delta 版本不变。
+  临时 SQL profile 在更新 checkpoint 和提交标志后抛错，两项写入一起回滚，原 Run、位置和版本不变。
+  失败 Run 保留候选 ID 42 与完整 manifest，Delta 已追加 1 行，重跑前须核对发布证据。
+  [验收说明](operations/FABRIC_UAT.md#local-tests)已更新。隔离 Docker 完整套件 461 项及 4 个子测试通过
+  （122.98 秒，无跳过），Ruff 和 Git 差异检查通过。下一步为 05.1，平台验收仍见 06。
 
 **验收**　接入第二张同类表只改配置及测试数据，通用 manager、SQL 和其他 reader 中没有游标特例。
 当 reader 需要源端快照时，在 reader 或 staging 层满足，避免通用控制面解释业务键。
 
-## 08 · 按需拆分单表任务（可选）
+## 08 · PostgreSQL 单入口与多 Activity 模板
 
-**触发条件**　只有明确需要独立调度、权限隔离或跨会话检查时才推进。单会话可独立启用第 02 项的 staging。
-[当前示例 L207–226](../examples/ingest_postgresql_to_bronze.py#L207) 先登记候选位置，
-[缓存函数 L279–290](../src/enterprise_fabric_framework/producer/runtime.py#L279) 只调用 persist。
-两者都不能证明业务数据已持久化。[JDBC L81–84](../src/enterprise_fabric_framework/producer/readers/jdbc_reader.py#L81)
-不提供源版本，重读相同上下界仍可能看到不同内容。
+[模板选择](../examples/source_to_bronze/README.md) · [交接契约](architecture/SOURCE_TO_BRONZE_PIPELINE.md#independent-postgresql-activities) · [SQL 升级](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#stage-result-reads)
 
-| 子任务 | 输入 | 输出和持久化 | 失败处理 |
-|---|---|---|---|
-| B1 启动、计划、读取 | 冻结 execution、checkpoint | SQL plan/batch_ref，写 staging Delta 并固定版本后登记候选位置及引用 | 落表未确认不放行，核查孤立 staging |
-| B2 Schema 和 DQ | 同一 staging relation/version | SQL 检查证据及发布计数。批准后的数据改变时写新 Delta 版本 | 阻断则不发布。仅校验时复用原版本 |
-| B3 发布 | 批准后的固定版本、计数、batch_ref | Bronze Delta，SQL manifest 和可用的 Bronze 版本 | 结果不确定走第 06 项核查流程 |
-| B4 对账、提交、表终态 | 同批 manifest、执行键和 batch_ref | SQL reconciliation、checkpoint、表结果 | 对账失败保留 manifest；提交重放使用原身份 |
+用户已明确需要独立调度 Schema、DQ 和对账。原 08.1–08.3 的 staging、证据回读与版本验证
+分别归入 08.4、08.3、08.10。计划和读取仍在同一入口，无需单独回读计划。
 
-- [ ] 08.1 跨会话传递业务数据时要求开启 staging。下游按 Run/config/batch 读取已登记的路径和版本，
-  多个会话需将根路径解析到同一存储位置，优先由 pipeline 传入跨会话可访问的完整路径。
-  下游按 versionAsOf 读取，验证权限、版本保留和清理时间。staging 与 Bronze 版本分别记录。
-- [ ] 08.2 需要分开计划和读取时再加 `load_pinned_read_plan`。需要独立对账时再加
-  `load_bronze_manifest`。核对[对账持久化额外写入的 batch_ref](../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/base.py#L373)
-  与[严格 JSON 契约](../src/enterprise_fabric_framework/contracts/common.py#L19)，补往返测试。
-- [ ] 08.3 两个独立 Spark 会话间修改源表并写入较新 staging 版本，验证下游仍处理原批准版本。
-  发布后用 manifest 完成对账与提交，无需再次物化业务行。
+- [x] 08.1 迁移单入口，保留旧模块公开导入和父 Pipeline 启动方式。
+- [x] 08.2 共享 SQL 连接配置、Spark、Reader 和 Feature 解析，按开关预检。
+- [x] 08.3 Manager 回读 Schema、DQ、Manifest 和对账证据，验证身份和批次。
+- [x] 08.4 多入口分配前要求共享 staging，恢复 SQL 登记的初始 Delta 版本。
+- [x] 08.5 A 整组预检，B1 只启动一次，固定计划并登记捕获结果。
+- [x] 08.6 B2 和 B3 独立检查，关闭时不启动对应任务。失败先保存证据。
+- [x] 08.7 B4 检查发布资格，B5 仅依赖 Manifest 计数对账。
+- [x] 08.8 B6 处理成功和失败终态，C 核对所有预期表，拒绝缺失终态。
+- [x] 08.9 本地支持进程内调试与独立进程调度。默认按表串行。
+- [x] 08.10 双模板结果对照和跨进程故障验收。
+- [x] 08.11 两套模板的 README、架构契约和部署映射。新增数据源示例按[双入口与共享后端规范](architecture/SOURCE_TO_BRONZE_PIPELINE.md#paired-examples-and-shared-backend)验收。
 
-**验收**　跨 task 只传有界元数据。相同计划、候选位置与 staging 版本能关联到同一批次，
-发布前后故障均能定位到明确的证据和恢复动作。
+**Docker 验证 · 2026-12-13**　使用 PostgreSQL、SQL Server 和 Spark/Delta。通过
+[入口测试](../tests/examples/test_postgresql_activities.py)覆盖八种开关组合、整组预检失败、
+缺少阶段结果和提交版本冲突。[集成测试](../tests/control_plane/test_checkpoint_sql_server.py)
+对单入口和拆分入口执行相同的两批断言。首批两行成功，次批 DQ 失败，Bronze 版本与游标不变。
+多表组的第一张表读取失败后，第二张表仍完成全量发布。重复调用已有 Manifest 的发布步骤没有重复追加。
+
+在独立子进程完成 B1 后，另一个 Spark 会话向 PostgreSQL 和 staging 分别追加不同记录。
+后续进程仍发布原版本两行，按原批次完成对账和提交。完整 Docker 套件 **512 项和 4 个子测试通过**
+（260.09 秒，无跳过）。Ruff、Git 差异检查和 19 个相关文件的常规 mypy 通过。
+全量 98 个文件使用 `--ignore-missing-imports` 通过，默认全量依赖限制见复审记录。
+
+使用仓库自带的 `local_postgresql` 组运行多入口 CLI。进程内模式两表均通过。
+独立进程模式关闭三项检查后，`local_postgresql_full` 成功，日志中未启动三个可选任务。
+升级自定义 SQL profile 需要补齐四份回读脚本，本次无 DDL 变更。
+
+**范围**　支持当前告警和阻断型 DQ。改变待发布行集的规则需要独立批准版本，暂未支持。
+单表发布仍要求串行。发布结果不确定时先核对 SQL 和 Delta history，禁止自动重试追加。
+平台的身份权限、版本保留、清理和调度行为仍待 06.1–06.4 验收。

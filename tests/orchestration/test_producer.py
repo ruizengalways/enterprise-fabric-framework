@@ -4,7 +4,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from enterprise_fabric_framework.control_plane import BronzeRunAlreadyClaimedError
+from enterprise_fabric_framework.control_plane import BronzeTableAlreadyStartedError
 from enterprise_fabric_framework.orchestration.bronze import run_bronze_group
 from enterprise_fabric_framework.orchestration.parent import PipelineRequest, run_parent
 from enterprise_fabric_framework.producer.contracts import BronzeRunError, ExecutionGroupResult, ProducerRunResult
@@ -40,14 +40,15 @@ def test_one_reader_is_reused_and_one_failed_table_does_not_stop_peers():
     manager.commit_checkpoint.assert_not_called()
 
 
-def test_duplicate_claim_never_replaces_the_first_result():
+def test_duplicate_start_never_replaces_the_first_result(caplog):
     prepared = group(execution(incremental=True))
     manager = manager_for(prepared)
-    manager.mark_bronze_run_running.side_effect = BronzeRunAlreadyClaimedError("already running")
+    manager.start_table.side_effect = BronzeTableAlreadyStartedError("already running")
     reader = JdbcReader(Mock(), url="jdbc:test", username="user", password="fixture")
-    with patch.object(reader, "read_batch") as read, pytest.raises(BronzeRunAlreadyClaimedError):
+    with patch.object(reader, "read_batch") as read, pytest.raises(BronzeTableAlreadyStartedError):
         run_bronze_group(manager, prepared, resolve_reader=lambda _: reader)
     read.assert_not_called()
+    assert "stage=START_TABLE status=FAILED code=ALREADY_STARTED" in caplog.text
     manager.fetch_source_checkpoint.assert_not_called()
     manager.record_bronze_run_result.assert_not_called()
     manager.record_execution_group_result.assert_not_called()
@@ -66,3 +67,42 @@ def test_deferred_group_does_not_launch_silver():
                          run_bronze=Mock(return_value=result), prepare_silver=silver)
     assert outcome.bronze == result
     silver.assert_not_called()
+
+
+def test_custom_reader_boolean_controls_checkpoint_for_each_table():
+    class OrdersReader(JdbcReader):
+        def validate_config(self, config, *, schema_policy) -> bool:
+            return config.read_mode == "INCREMENTAL"
+
+    prepared = group(execution("snapshot"), execution("changes", incremental=True))
+    manager = manager_for(prepared)
+    reader = OrdersReader(Mock(), url="jdbc:test", username="user", password="fixture")
+    with (
+        patch.object(reader, "read_full", return_value=spark_frame()),
+        patch.object(reader, "read_watermark", return_value=spark_frame()),
+        patch.object(DefaultBronzeWriterResolver, "resolve"),
+    ):
+        outcome = run_bronze_group(manager, prepared, resolve_reader=lambda _: reader)
+    assert outcome.status == "SUCCEEDED", outcome.to_json()
+    manager.fetch_source_checkpoint.assert_called_once_with(source_to_bronze_config_id="changes")
+    manager.commit_checkpoint.assert_called_once_with(
+        pipeline_run_id=prepared.pipeline_run_id, source_to_bronze_config_id="changes",
+        batch_ref=outcome.run_results[1].manifest.batch_ref,
+    )
+
+
+@pytest.mark.parametrize("invalid", [False, 1, None, "true"])
+def test_invalid_checkpoint_flag_blocks_group_before_start(invalid):
+    prepared = group(execution("snapshot"), execution("changes", incremental=True))
+    manager = manager_for(prepared)
+    reader = JdbcReader(Mock(), url="jdbc:test", username="user", password="fixture")
+    with (
+        patch.object(reader, "validate_config", side_effect=[False, invalid]),
+        patch.object(reader, "plan_read") as plan,
+    ):
+        outcome = run_bronze_group(manager, prepared, resolve_reader=lambda _: reader)
+    peer, failed = outcome.run_results
+    assert peer.status == "DEFERRED"
+    assert failed.error.code == "INVALID_SOURCE_PARAMETERS"
+    manager.start_table.assert_not_called()
+    plan.assert_not_called()

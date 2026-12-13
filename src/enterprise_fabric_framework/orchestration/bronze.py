@@ -7,7 +7,7 @@ import logging
 
 from enterprise_fabric_framework.control_plane import (
     BronzeControlPlaneManager,
-    BronzeRunAlreadyClaimedError,
+    BronzeTableAlreadyStartedError,
     CheckpointVersionConflictError,
 )
 from enterprise_fabric_framework.producer.contracts import (
@@ -17,6 +17,7 @@ from enterprise_fabric_framework.producer.contracts import (
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     ProducerRunResult,
+    SourceReadConfig,
     execution_group_status,
 )
 from enterprise_fabric_framework.producer.readers import ReaderResolutionError, SourceReader
@@ -50,6 +51,7 @@ LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class BronzeTableComponents:
     reader: SourceReader
+    source_config: SourceReadConfig
     requires_checkpoint: bool
     execution: PreparedBronzeExecution
     writer: BronzeWriter
@@ -59,8 +61,76 @@ class BronzeTableComponents:
     commit_evidence_resolver: DeltaCommitEvidenceResolver | None
 
     def validate_execution(self, execution: PreparedBronzeExecution) -> None:
-        if self.execution != execution:
+        if self.execution != execution or not self.source_config.matches(execution.execution_spec):
             raise ValueError("components belong to a different execution or configuration")
+
+
+def bind_bronze_table(
+    execution: PreparedBronzeExecution,
+    *,
+    resolve_reader: Callable[[str], SourceReader],
+    commit_evidence_resolver: DeltaCommitEvidenceResolver | None = None,
+) -> BronzeTableComponents:
+    """Validate one frozen spec and bind local components without starting or reading the table."""
+    spec = execution.execution_spec
+    audit = StageLog(LOGGER, execution.pipeline_run_id, execution.source_to_bronze_config_id)
+    audit.start("PREFLIGHT")
+    code = "INVALID_SOURCE_PARAMETERS"
+    try:
+        reader = resolve_reader(spec.source_reader)
+        source_config = spec.source_config
+        requires_checkpoint = reader.validate_config(
+            source_config,
+            schema_policy=spec.schema_policy if spec.features.schema_enabled else None,
+        )
+        if not source_config.matches(spec):
+            raise ValueError("reader.validate_config changed the frozen reader options")
+        if type(requires_checkpoint) is not bool:
+            raise TypeError("reader.validate_config must return a boolean")
+        if requires_checkpoint != (spec.read_mode == "INCREMENTAL"):
+            raise ValueError("reader checkpoint requirement disagrees with read_mode")
+        code = "UNSUPPORTED_CAPABILITY"
+        writer = DefaultBronzeWriterResolver().resolve(spec.bronze_writer)
+        quality = (
+            DefaultQualityEvaluatorResolver().resolve(spec.quality_rules)
+            if spec.features.data_quality else None
+        )
+        reconciliation = (
+            DefaultReconciliationEvaluatorResolver().resolve(spec.reconciliation_rules)
+            if spec.features.reconciliation else None
+        )
+        if spec.features.schema_enabled and spec.schema_policy is None:
+            raise ProducerRuntimeError("MISSING_SCHEMA_POLICY", "VALIDATE_CAPABILITIES", retryable=False)
+        try:
+            writer.validate_target(spec.bronze_target)
+        except ValueError as error:
+            raise ProducerRuntimeError(
+                "INVALID_BRONZE_TARGET", "VALIDATE_CAPABILITIES", retryable=False,
+            ) from error
+        if (spec.features.data_quality and quality is None) or (
+            spec.features.reconciliation and reconciliation is None
+        ):
+            raise ProducerRuntimeError("MISSING_POLICY_EVALUATOR", "VALIDATE_CAPABILITIES", retryable=False)
+        components = BronzeTableComponents(
+            execution=execution,
+            reader=reader,
+            source_config=source_config,
+            requires_checkpoint=requires_checkpoint,
+            writer=writer,
+            schema_validator=SparkSchemaValidator() if spec.features.schema_enabled else None,
+            quality_evaluator=quality,
+            reconciliation_evaluator=reconciliation,
+            commit_evidence_resolver=commit_evidence_resolver,
+        )
+    except Exception as error:
+        if isinstance(error, (ProducerRuntimeError, ReaderResolutionError)):
+            code = error.code
+        elif isinstance(error, NotImplementedError):
+            code = "READER_CAPTURE_MODE_UNSUPPORTED"
+        audit.fail(error, code)
+        raise ProducerRuntimeError(code, "VALIDATE_CAPABILITIES", retryable=False) from None
+    audit.done()
+    return components
 
 
 def preflight_bronze_group(
@@ -69,67 +139,17 @@ def preflight_bronze_group(
     resolve_reader: Callable[[str], SourceReader],
     commit_evidence_resolver: DeltaCommitEvidenceResolver | None = None,
 ) -> tuple[dict[str, BronzeTableComponents], dict[str, BronzeRunError]]:
-    """Resolve and validate every table's components before any claim or source I/O."""
+    """Resolve and validate every table's components before starting any table or reading the source."""
     components: dict[str, BronzeTableComponents] = {}
     failed: dict[str, BronzeRunError] = {}
     for execution in group.executions:
         config_id = execution.source_to_bronze_config_id
-        spec = execution.execution_spec
-        audit = StageLog(LOGGER, group.pipeline_run_id, config_id)
-        audit.start("PREFLIGHT")
-        code = "INVALID_SOURCE_PARAMETERS"
         try:
-            reader = resolve_reader(spec.source_reader)
-            capabilities = reader.validate_config(
-                spec.source_config,
-                schema_policy=spec.schema_policy if spec.features.schema_enabled else None,
+            components[config_id] = bind_bronze_table(
+                execution, resolve_reader=resolve_reader, commit_evidence_resolver=commit_evidence_resolver,
             )
-            if capabilities.requires_checkpoint != (spec.read_mode == "INCREMENTAL"):
-                raise ValueError("reader checkpoint requirement disagrees with read_mode")
-            code = "UNSUPPORTED_CAPABILITY"
-            writer = DefaultBronzeWriterResolver().resolve(spec.bronze_writer)
-            quality = (
-                DefaultQualityEvaluatorResolver().resolve(spec.quality_rules)
-                if spec.features.data_quality else None
-            )
-            reconciliation = (
-                DefaultReconciliationEvaluatorResolver().resolve(spec.reconciliation_rules)
-                if spec.features.reconciliation else None
-            )
-            if spec.features.schema_enabled and spec.schema_policy is None:
-                raise ProducerRuntimeError("MISSING_SCHEMA_POLICY", "VALIDATE_CAPABILITIES", retryable=False)
-            try:
-                writer.validate_target(spec.bronze_target)
-            except ValueError as error:
-                raise ProducerRuntimeError(
-                    "INVALID_BRONZE_TARGET", "VALIDATE_CAPABILITIES", retryable=False,
-                ) from error
-            if (spec.features.data_quality and quality is None) or (
-                spec.features.reconciliation and reconciliation is None
-            ):
-                raise ProducerRuntimeError("MISSING_POLICY_EVALUATOR", "VALIDATE_CAPABILITIES", retryable=False)
-            components[config_id] = BronzeTableComponents(
-                execution=execution,
-                reader=reader,
-                requires_checkpoint=capabilities.requires_checkpoint,
-                writer=writer,
-                schema_validator=SparkSchemaValidator() if spec.features.schema_enabled else None,
-                quality_evaluator=quality,
-                reconciliation_evaluator=reconciliation,
-                commit_evidence_resolver=commit_evidence_resolver,
-            )
-        except Exception as error:
-            if isinstance(error, ProducerRuntimeError):
-                code = error.code
-            elif isinstance(error, ReaderResolutionError):
-                code = error.code
-            elif isinstance(error, NotImplementedError):
-                code = "READER_CAPTURE_MODE_UNSUPPORTED"
-            audit.fail(error, code)
-            failed[config_id] = BronzeRunError(code=code, stage="VALIDATE_CAPABILITIES")
-
-        else:
-            audit.done()
+        except ProducerRuntimeError as error:
+            failed[config_id] = error.as_contract()
     return components, failed
 
 
@@ -162,7 +182,8 @@ def run_bronze_group(
         config_id = execution.source_to_bronze_config_id
         table_log = StageLog(LOGGER, execution.pipeline_run_id, config_id)
         if failed:
-            table_log.skip("CLAIM", "group_preflight_failed")
+            # Failed checks mark their tables FAILED and defer the rest of the group.
+            table_log.skip("START_TABLE", "group_preflight_failed")
             result = preflight_blocked_result(execution, failed)
         else:
             result = run_bronze_table(manager, execution, components[config_id])
@@ -177,6 +198,21 @@ def run_bronze_group(
         run_results=tuple(results),
     )
     with group_log.step("RECORD_GROUP_RESULT", tables=len(results), outcome=outcome.status):
+        manager.record_execution_group_result(outcome)
+    return outcome
+
+
+def finalize_bronze_group(
+    manager: BronzeControlPlaneManager, pipeline_run_id: str,
+) -> ExecutionGroupResult:
+    """Finalize a split run from persisted table outcomes without starting any table."""
+    log = StageLog(LOGGER, pipeline_run_id)
+    with log.step("LOAD_TABLE_RESULTS"):
+        results = manager.load_table_results(pipeline_run_id)
+    outcome = ExecutionGroupResult(
+        pipeline_run_id=pipeline_run_id, status=execution_group_status(results), run_results=results,
+    )
+    with log.step("RECORD_GROUP_RESULT", tables=len(results), outcome=outcome.status):
         manager.record_execution_group_result(outcome)
     return outcome
 
@@ -198,8 +234,8 @@ def run_bronze_table(
     captured_batch_ref = selected_rows = None
     log = StageLog(LOGGER, run_id, config_id)
     try:
-        log.start("CLAIM")
-        manager.mark_bronze_run_running(**identity, requires_checkpoint=requires_checkpoint)
+        log.start("START_TABLE")
+        manager.start_table(**identity, requires_checkpoint=requires_checkpoint)
         log.done()
         checkpoint = None
         if requires_checkpoint:
@@ -210,10 +246,11 @@ def run_bronze_table(
             log.skip("FETCH_CHECKPOINT", "full_snapshot")
 
         log.start("PLAN_READ")
-        config = spec.source_config
+        config = components.source_config
         plan = components.reader.plan_read(
             config, position=checkpoint.position if checkpoint else None, started_at=started_at,
         )
+        components.validate_execution(execution)
         log.done()
         log.start("PIN_READ_PLAN")
         version = checkpoint.row_version if checkpoint else 0
@@ -225,6 +262,7 @@ def run_bronze_table(
         log.start("READ_SOURCE")
         original_plan = pinned.plan.canonical_hash()
         batch = components.reader.read_batch(config, plan=pinned.plan)
+        components.validate_execution(execution)
         if pinned.plan.canonical_hash() != original_plan:
             raise ValueError("reader modified the pinned plan")
         if (batch.next_position is not None) != components.requires_checkpoint:
@@ -323,8 +361,8 @@ def run_bronze_table(
             log.done(checkpoint_committed="true")
         else:
             log.skip("COMMIT_CHECKPOINT", "full_snapshot")
-    except BronzeRunAlreadyClaimedError as error:
-        log.fail(error, "ALREADY_CLAIMED")
+    except BronzeTableAlreadyStartedError as error:
+        log.fail(error, "ALREADY_STARTED")
         raise
     except Exception as error:
         diagnostic = describe_bronze_failure(log.stage, error)

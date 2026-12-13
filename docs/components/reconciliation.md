@@ -16,12 +16,28 @@ The package publishes `SUPPORTED_RECONCILIATION_RULE_REFS` for discovery. The de
 `ReconciliationEvaluatorResolver` supports `row_count_balance@1`. A new released reconciliation
 rule and its reference are added here, not to a global registry.
 
-`ReconciliationEvidence` carries input, output, and rejected row counts plus optional immutable
-input/output references. It contains no business rows. `ReconciliationEvaluator` is the abstract
-extension point; its `evaluate(evidence, run_id=...)` method returns a bounded
-`ReconciliationResult` composed of `ReconciliationRuleResult` values. A
-`CompositeReconciliationEvaluator` evaluates every configured `ReconciliationRule`, allowing
-custom count, hash, aggregate, or domain-specific rules to run together.
+The Bronze runtime checks the completed manifest against the pipeline run, configuration ID
+and target table before invoking a `ReconciliationEvaluator`. It passes the counts by name.
+
+```python
+result = evaluator.evaluate(
+    run_id=execution.pipeline_run_id,
+    input_rows=manifest.selected_rows,
+    output_rows=manifest.published_rows,
+    rejected_rows=manifest.rejected_rows,
+)
+```
+
+Each supplied count must be nonnegative. Pass `None` for an unknown input or output count.
+The row-count rule treats omitted or null `rejected_rows` as zero.
+`CompositeReconciliationEvaluator` passes the same three counts to each
+`ReconciliationRule.evaluate` and returns a bounded `ReconciliationResult` containing all
+`ReconciliationRuleResult` values.
+
+When migrating a custom evaluator or rule, replace the positional `ReconciliationEvidence`
+argument with the three keyword-only counts. Only the evaluator receives `run_id`.
+The former `input_ref` and `output_ref` remain available on the manifest as `batch_ref`
+and `target_commit_ref`. Plugins that require these references must obtain them separately.
 
 The default resolver composes `RowCountReconciliationRule` inside
 `CompositeReconciliationEvaluator` to prove the accounting invariant:

@@ -9,7 +9,7 @@ and outcomes. See [Python SQL operations](#python-sql-operations) for deployment
 2. Apply [002_source_to_bronze_control.sql](../../init/control_plane/002_source_to_bronze_control.sql).
 3. Apply [003_bronze_schema_evidence.sql](../../init/control_plane/003_bronze_schema_evidence.sql).
 4. Register configurations, their Bronze policies and optional rules in the deployment's metadata.
-5. Run the [PostgreSQL Bronze entry point](../../examples/ingest_postgresql_to_bronze.py) and verify the
+5. Run the [PostgreSQL Bronze entry point](../../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py) and verify the
    [Fabric UAT checklist](../operations/FABRIC_UAT.md).
 
 For an existing development database with the current reader schema, reapply script 002
@@ -84,12 +84,19 @@ and checkpoint commit operations.
 verbose=True, source_reader_names=None)` validates a mapping of
 configuration IDs to typed `ProducerExecutionSpec` values. It checks reader names when supplied,
 then uses the supplied selection and specs to allocate a fresh parent Run and its table rows in
-one transaction. Each table row retains its prepared `execution_spec_json` for audit. The parent
+one transaction. Each table row retains its frozen `execution_spec_json`. The parent
 records optional external lineage from `OrchestrationContext(orchestrator=..., run_id=...,
 step_run_id=...)` in the [pipeline run columns](#control-pipeline-run). The public result
 contains the context, one shared `pipeline_run_id` and a tuple of `PreparedBronzeExecution` values.
 Existing callers can supply either or both of `fabric_pipeline_run_id` and `fabric_operation_id`
-as an alternative to the context. The manager maps them to the corresponding fields for `fabric`.
+as an alternative to the context. The manager maps them to the corresponding fields for `fabric`
+and rejects mixed inputs before allocation.
+
+Read external IDs from `group.orchestration_context.run_id` and `.step_run_id` when the context
+is present. New prepared groups serialize external IDs only inside `orchestration_context`.
+The version 1 reader accepts older groups with top-level Fabric IDs and rejects conflicting
+copies. Custom allocation SQL can still read the two legacy keys from the allocation payload.
+The manager derives them from the Fabric context and sends nulls for other orchestrators.
 
 `load_configurations()` determines selection eligibility and reads the parameters for the Run.
 Changes to enabled flags, group membership, or configured parameters after that load take effect
@@ -117,6 +124,86 @@ An invalid selection or spec raises `ValueError`; a missing selection result rai
 `LookupError`. Prepared specs contain references and bounded policies. Deployment bindings,
 credentials and Spark objects stay with their respective reader or deployment component.
 
+### Restore a prepared table execution
+
+A child task can use its own manager to recover the original `PreparedBronzeExecution` by key.
+
+```python
+execution = manager.load_prepared_execution(pipeline_run_id, source_to_bronze_config_id)
+```
+
+The read uses the stored specification, including reader options, policies, feature settings
+and staging root. It works after metadata changes or a configuration is disabled. It neither
+allocates a Run nor starts the table. Reading a running or terminal execution does not authorize
+another start. The [start rules](#starting-a-table) still apply.
+
+Custom SQL profiles must add [load_prepared_execution.sql](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/load_prepared_execution.sql)
+before upgrading the manager. Bind `:pipeline_run_id` and `:source_to_bronze_config_id` and
+return those two columns plus `execution_spec_json` from the matching execution row.
+A missing row raises `LookupError`. Duplicate rows or a mismatched key raise `RuntimeError`.
+Invalid identifiers or a malformed specification raise `ValueError`.
+
+### Starting a table
+
+Call `manager.start_table(pipeline_run_id=..., source_to_bronze_config_id=..., requires_checkpoint=...)`
+after preflight. The [start statement](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/start_table.sql)
+updates only the matching `PREPARED` row. One updated row freezes the checkpoint requirement
+and records the UTC start time in the existing `claimed_at` column. The flag must match
+the frozen read mode. Only incremental tables require checkpoints. No DDL change is needed.
+
+Custom SQL profiles must replace `mark_bronze_run_running.sql` with `start_table.sql`.
+Keep the same three bound parameters. Return one row with `start_status` set to `STARTED`
+on success or `ALREADY_STARTED` for an existing execution outside `PREPARED`. Raise a SQL
+error for a missing execution. A duplicate start leaves the original row untouched.
+
+Update callers of `mark_bronze_run_running` to use `start_table` and catch
+`BronzeTableAlreadyStartedError` in place of `BronzeRunAlreadyClaimedError`. Both runners
+log the duplicate as `START_TABLE` with code `ALREADY_STARTED` and propagate the exception
+before reading the source or writing a replacement table or group result.
+
+### Table completion
+
+The terminal write locks the execution row and checks replay first. Once a table is running,
+a preflight failure, deferred peer or failed start from another launcher cannot replace its
+outcome. For a successful table, the source evidence must match the run ID, configuration ID,
+source reference, read mode and batch reference. The stored complete manifest and
+reconciliation result must agree with the canonical JSON of the submitted
+evidence. The reconciliation storage document carries an additional batch reference, which
+SQL checks separately. Enabled schema and quality checks must also match the saved results.
+A quality or reconciliation warning requires `SUCCEEDED_WITH_WARNINGS`.
+
+Custom SQL profiles must update `start_table.sql`, `record_reconciliation_result.sql`,
+`commit_checkpoint.sql` and `record_bronze_run_result.sql` together to enforce these checks.
+Keep the existing bindings and replay hashes.
+
+### Group finalization
+
+`load_table_results(pipeline_run_id)` reads every table allocated to the Run, including
+unfinished executions. These rows define the expected configuration IDs independently of
+current metadata and child task outputs. It returns a tuple of validated `ProducerRunResult`
+values sorted by configuration ID. An empty selection raises `LookupError`. A missing terminal
+result, duplicate row or mismatch between the row and the result raises `RuntimeError`.
+Malformed result JSON raises `ValueError`. The error identifies the affected run or table.
+A recorded `DEFERRED` result counts as terminal even when `completed_at` is null.
+
+The first group write locks the parent and its prepared table rows in one transaction.
+Every prepared key must occur exactly once in the submission. Each submitted table must match
+the stored terminal status, canonical JSON and digest. SQL verifies the aggregate using the
+same precedence as `execution_group_status`. A failed table yields `PARTIAL_FAILURE`, followed
+in priority by `DEFERRED`, `SUCCEEDED_WITH_WARNINGS` and `SUCCEEDED`.
+A rejected write leaves the group available for a corrected submission.
+
+The manager sorts table results by configuration ID before storing group JSON. In-process
+runners still return results in execution order. Retrying finalization in a different completion
+order produces the same persisted digest. Finish pending replays of older unsorted group JSON
+with the original profile and client before upgrading.
+
+Custom SQL profiles must add [load_table_results.sql](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/load_table_results.sql)
+and update [record_execution_group_result.sql](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/record_execution_group_result.sql)
+together. Bind `:pipeline_run_id` for the read and return `pipeline_run_id`,
+`source_to_bronze_config_id`, `status` and `result_json` for every allocated table.
+The write binds `:payload_json` and must enforce the same checks even for direct submissions.
+
 ## Python SQL operations
 
 Bronze managers require `sql_statements_directory` at construction and load the immediate SQL
@@ -128,6 +215,42 @@ writes after successful execution and result collection. Ordered commands from
 For a deployment-specific profile, start from the [packaged SQL files](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common).
 Keep each operation name, bound parameter and returned field expected by the manager. Map your
 physical table names to those projections and preserve the state and transaction rules below.
+
+### Stage result reads
+
+Every SQL profile must include `load_schema_result.sql`, `load_quality_result.sql`,
+`load_bronze_manifest.sql` and `load_reconciliation_result.sql`. Upgrade these files
+together with the package, including for single-activity deployments. No DDL changes
+are required for these operations.
+
+Each manager method takes a prepared execution and keyword `batch_ref`. Bind
+`:pipeline_run_id`, `:source_to_bronze_config_id` and `:batch_ref`. Return the three keys,
+the table execution's `status` and the stage's nullable `result_json`. Start from a registered
+capture and left join its evidence by execution key. Only one batch can be registered for
+that key. An absent stage returns `None`. An unknown or mismatched capture raises
+`LookupError`. With `running=True` a terminal execution is rejected before further work.
+
+Validate the embedded execution IDs, frozen schema reference, manifest target and batch
+where applicable. Check and remove the extra stored reconciliation batch reference before
+validating the strict result contract. Terminal evidence remains readable for inspection.
+
+### Staging evidence
+
+Deploy [record_captured_batch.sql](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/record_captured_batch.sql)
+and [load_staging_evidence.sql](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/load_staging_evidence.sql)
+together, including in custom profiles with staging disabled. No new columns are needed.
+
+- The capture write binds `:payload_json` and `:staging_suffix`. The manager derives the suffix
+  from both execution IDs using the [writer's path rules](SOURCE_TO_BRONZE_PIPELINE.md#optional-delta-staging).
+  It includes the leading and trailing slash. Keep this derived parameter outside the payload
+  so identical capture replays retain their digest. With staging enabled the stored path must
+  exactly equal the frozen root plus this suffix, including case. Each capture creates a new
+  Delta table and requires version 0. With staging disabled both path and version must be null.
+- The read binds `:pipeline_run_id`, `:source_to_bronze_config_id` and `:batch_ref`.
+  Return all three keys, the frozen `staging_root`, `staging_path` and `staging_delta_version`
+  only for a matching registered capture with staging evidence. Missing evidence raises
+  `LookupError`. The manager checks the returned keys, root, exact path and initial version
+  before [reopening the batch](SOURCE_TO_BRONZE_PIPELINE.md#reopen-a-captured-staging-batch).
 
 ### Bronze field names and replay
 
@@ -166,14 +289,13 @@ a fresh configuration ID and initialize it explicitly. Never reinterpret an old 
 - The first pinned plan identifies one batch and the observed checkpoint version. Identical plan
   and captured batch writes can be replayed. Conflicting content is rejected. Repeating a
   successful checkpoint commit for that batch returns success without advancing it again.
-- When `features.staging_root` is present in the frozen specification, capture requires a
-  path under that root and a nonnegative Delta version. With staging off both fields are null.
-  Both values participate in captured batch replay checks.
+- The [staging path and version](#staging-evidence) participate in captured batch replay checks.
 - Checkpoint lookup is read-only. An absent row means there is no committed position and the
   expected version is zero. The first successful commit inserts version one.
 - Checkpoint commit looks up the stored candidate for the matching batch. Its manifest must be
-  complete, and reconciliation must pass or be explicitly skipped. The SQL transaction compares
-  the version, writes the position, and marks the execution's checkpoint committed.
+  complete, and the [reconciliation gate](#control-bronze-reconciliation-result) must pass.
+  The SQL transaction compares the version, writes the position, and marks the execution's
+  checkpoint committed.
 - SQL validates batch identity and commit eligibility. Reader-specific position semantics belong
   to the selected reader. Snapshot runs skip checkpoint lookup and commit.
 - After a completed append, later failures preserve known
@@ -393,7 +515,7 @@ FOREIGN KEY (execution_group_id) REFERENCES metadata.execution_group(execution_g
 
 ### control.source_to_bronze_run
 
-One registered configuration within one pipeline Run, including its claim time and outcome.
+One registered configuration within one pipeline Run, including its start time and outcome.
 
 | Column | SQL type | Required / default | Allowed values / example | Meaning |
 |---|---|---|---|---|
@@ -403,7 +525,7 @@ One registered configuration within one pipeline Run, including its claim time a
 | `source_reader` | `nvarchar(128)` | Required | `partner_share` | Configured reader name selected during preparation, retained for audit. |
 | `bronze_target` | `nvarchar(512)` | Required | `bronze.crm_customer_v1` | Descriptive append target from the prepared configuration. |
 | `read_mode` | `nvarchar(32)` | Required | `FULL`, `INCREMENTAL` | Managed mode copied from the frozen configuration for audit. |
-| `execution_spec_json` | `nvarchar(max)` | Required; valid JSON | Actual ProducerExecutionSpec | Validated table parameters retained for audit. |
+| `execution_spec_json` | `nvarchar(max)` | Required; valid JSON | Actual ProducerExecutionSpec | Frozen table parameters for task handoff and audit. |
 | `status` | `nvarchar(32)` | Required | `PREPARED`, `RUNNING`; then Bronze outcome | Bronze outcomes: SUCCEEDED, SUCCEEDED_WITH_WARNINGS, DEFERRED, FAILED. |
 | `requires_checkpoint` | `bit` | Nullable | `0` or `1` | Reader capability recorded when the run starts. |
 | `batch_ref` | `nvarchar(72)` | Nullable | `batch://` followed by a SHA-256 digest | Identity of the run's pinned batch. |
@@ -419,7 +541,7 @@ One registered configuration within one pipeline Run, including its claim time a
 | `result_payload_hash` | `char(64)` | Nullable | 64 hexadecimal characters | SQL SHA-256 of the exact persisted result payload, used to detect conflicting replay. |
 | `checkpoint_committed` | `bit` | Required; default `(0)` | `0` or `1` | Set after a successful checkpoint commit for this batch. |
 | `created_at` | `datetime2(6)` | Required; default `SYSUTCDATETIME()` | UTC timestamp; default `SYSUTCDATETIME()` | Time the run was prepared. |
-| `claimed_at` | `datetime2(6)` | Nullable | UTC timestamp | Time the execution transitioned to `RUNNING`; nullable for unclaimed or historical executions. |
+| `claimed_at` | `datetime2(6)` | Nullable | UTC timestamp | Time of the transition to `RUNNING`. May be null for historical records or executions that never started. |
 | `completed_at` | `datetime2(6)` | Nullable | UTC timestamp | Terminal evidence time; nullable before completion. `DEFERRED` run rows retain NULL. |
 
 ```sql
@@ -546,7 +668,7 @@ One aggregate reconciliation result per table execution.
 | `source_to_bronze_config_id` | `nvarchar(128)` | Required | `producer-101` | Identifies this table execution within the pipeline Run. |
 | `status` | `nvarchar(32)` | Required | `PASSED`, `WARNING`, `FAILED`, `SKIPPED` | Aggregate reconciliation outcome. `SKIPPED` records an explicit bypass with no rule results. |
 | `batch_ref` | `nvarchar(72)` | Required | Pinned batch reference | Identifies the published batch checked by reconciliation. |
-| `passed` | `bit` | Required | `0` or `1` | Whether reconciliation permits completion. `SKIPPED` is non-blocking. |
+| `passed` | `bit` | Required | `0` or `1` | Derived from status. Only `FAILED` produces `0`. |
 | `evidence_ref` | `nvarchar(1024)` | Nullable | `evidence://delivery-001` | Optional bounded reference to diagnostics; never business rows or credentials. |
 | `result_json` | `nvarchar(max)` | Required | Canonical versioned JSON object | Full typed result. Normalized columns are projections of this document; bounded evidence only. |
 | `payload_hash` | `char(64)` | Required | 64 hexadecimal characters | SQL SHA-256 of the exact canonical payload. This is not the prefixed Python plan hash. |
@@ -558,9 +680,18 @@ FOREIGN KEY (pipeline_run_id, source_to_bronze_config_id)
   REFERENCES control.source_to_bronze_run(pipeline_run_id, source_to_bronze_config_id)
 ```
 
-The runtime gates on critical failure. The cursor SQL batch additionally requires
-`passed = 1`; callers must preserve the result contract rather than infer passed from a status
-string. Evidence and its normalized rule rows/audit event are persisted in one transaction.
+The runtime validates plugin results before recording them. A conflicting `passed` value or a
+plugin returning `SKIPPED` fails the table at reconciliation and preserves the complete manifest.
+A valid `FAILED` result is recorded before the table stops. Evidence, normalized rule rows and
+the audit event are persisted in one transaction.
+
+Checkpoint SQL matches the execution key and batch reference exactly, including case and length,
+before accepting a commit or replay. For a new commit it requires a passing schema result and
+a passing or warning quality result when those checks are enabled. Both checkpoint commit and
+successful table completion require `passed = 1` and check the reconciliation status against the frozen
+`execution_spec_json` for this table. With reconciliation enabled (the default for older specs),
+only `PASSED` and `WARNING` qualify. With reconciliation explicitly disabled, only the
+runtime-generated `SKIPPED` outcome qualifies.
 
 <a id="control-bronze-reconciliation-rule-result"></a>
 
@@ -660,8 +791,8 @@ allowed subset. For example, PARTIAL_FAILURE is a group outcome, not a Bronze ta
 
 | Value | Scope | Meaning |
 |---|---|---|
-| `PREPARED` | Pipeline/Bronze run | Current configuration and fresh identities have been prepared; execution has not claimed the Bronze run. |
-| `RUNNING` | Bronze run | The execution has been claimed and its terminal result is pending. |
+| `PREPARED` | Pipeline/Bronze run | Configuration and execution IDs are ready for the first start. |
+| `RUNNING` | Bronze run | The table has started and its terminal result is pending. |
 | `SUCCEEDED` | Bronze/group outcome | All required work completed without warning outcomes. |
 | `SUCCEEDED_WITH_WARNINGS` | Bronze/group outcome | Required work completed with non-blocking DQ or reconciliation warnings. |
 | `DEFERRED` | Bronze/group outcome | A table skipped before execution, for example when a peer fails group preflight. A group is deferred when at least one table is deferred and none failed. |

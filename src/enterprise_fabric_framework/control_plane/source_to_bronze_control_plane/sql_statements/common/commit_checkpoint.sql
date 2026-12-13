@@ -1,17 +1,24 @@
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 
-DECLARE @run_id nvarchar(128) = :pipeline_run_id;
-DECLARE @config_id nvarchar(128) = :source_to_bronze_config_id;
-DECLARE @batch_ref nvarchar(72) = :batch_ref;
+DECLARE @run_id nvarchar(max) = :pipeline_run_id;
+DECLARE @config_id nvarchar(max) = :source_to_bronze_config_id;
+DECLARE @batch_ref nvarchar(max) = :batch_ref;
 DECLARE @expected bigint, @status nvarchar(32), @requires_checkpoint bit, @committed bit;
+DECLARE @reconciliation nvarchar(4000), @schema_enabled nvarchar(4000), @data_quality nvarchar(4000);
 DECLARE @cursor_schema_ref nvarchar(128), @cursor_payload nvarchar(max);
 
 SELECT @status = status, @requires_checkpoint = requires_checkpoint, @committed = checkpoint_committed,
        @expected = checkpoint_read_version, @cursor_schema_ref = next_cursor_schema_ref,
-       @cursor_payload = next_cursor_payload
+       @cursor_payload = next_cursor_payload,
+       @schema_enabled = COALESCE(JSON_VALUE(execution_spec_json, '$.features.schema_enabled'), N'true'),
+       @data_quality = COALESCE(JSON_VALUE(execution_spec_json, '$.features.data_quality'), N'true'),
+       @reconciliation = COALESCE(JSON_VALUE(execution_spec_json, '$.features.reconciliation'), N'true')
 FROM control.source_to_bronze_run WITH (UPDLOCK, HOLDLOCK)
-WHERE pipeline_run_id = @run_id AND source_to_bronze_config_id = @config_id AND batch_ref = @batch_ref;
+WHERE pipeline_run_id = @run_id AND source_to_bronze_config_id = @config_id AND batch_ref = @batch_ref
+  AND CONVERT(varbinary(max), pipeline_run_id) = CONVERT(varbinary(max), @run_id)
+  AND CONVERT(varbinary(max), source_to_bronze_config_id) = CONVERT(varbinary(max), @config_id)
+  AND CONVERT(varbinary(max), batch_ref) = CONVERT(varbinary(max), @batch_ref);
 
 IF @committed = 1
 BEGIN
@@ -28,9 +35,19 @@ IF NOT EXISTS (
     JOIN control.source_to_bronze_reconciliation_result q
         ON q.pipeline_run_id = m.pipeline_run_id AND q.source_to_bronze_config_id = m.source_to_bronze_config_id
         AND q.batch_ref = m.batch_ref
+    LEFT JOIN control.source_to_bronze_schema_result s
+        ON s.pipeline_run_id = m.pipeline_run_id AND s.source_to_bronze_config_id = m.source_to_bronze_config_id
+    LEFT JOIN control.source_to_bronze_quality_result d
+        ON d.pipeline_run_id = m.pipeline_run_id AND d.source_to_bronze_config_id = m.source_to_bronze_config_id
     WHERE m.pipeline_run_id = @run_id AND m.source_to_bronze_config_id = @config_id
         AND m.batch_ref = @batch_ref AND m.completion_state = N'COMPLETE' AND q.passed = 1
-) THROW 51037, 'Checkpoint requires complete publication and passed reconciliation for the batch.', 1;
+        AND (@schema_enabled = N'false' OR s.status = N'PASSED')
+        AND (@data_quality = N'false' OR d.overall_status IN (N'PASSED', N'WARNING'))
+        AND (
+            (@reconciliation = N'true' AND q.status IN (N'PASSED', N'WARNING'))
+            OR (@reconciliation = N'false' AND q.status = N'SKIPPED')
+        )
+) THROW 51037, 'Checkpoint requires complete publication and passed reconciliation for the batch and all enabled checks.', 1;
 
 DECLARE @current bigint;
 SELECT @current = row_version

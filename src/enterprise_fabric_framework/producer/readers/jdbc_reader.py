@@ -12,7 +12,7 @@ from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 
 from . import jdbc_keyset
 from .connection_health import ConnectionHealth, ConnectionHealthStatus
-from .reader import CapturedBatch, DataFrame, ReadCapabilities, validate_watermark_parameters
+from .reader import CapturedBatch, DataFrame, validate_watermark_parameters
 from .timestamp_table_reader import TimestampTableReader, filter_interval
 
 
@@ -66,11 +66,11 @@ class JdbcReader(TimestampTableReader):
 
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
-    ) -> ReadCapabilities:
+    ) -> bool:
         if jdbc_keyset.handles(config):
             _validate_table_ref(config.source_ref)
             jdbc_keyset.validate_options(config, schema_policy)
-            return ReadCapabilities(requires_checkpoint=True)
+            return True
         return super().validate_config(config, schema_policy=schema_policy)
 
     def plan_read(

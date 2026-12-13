@@ -9,7 +9,6 @@ from enterprise_fabric_framework.orchestration import bronze
 from enterprise_fabric_framework.producer.contracts import BronzeFeatures, Checkpoint, CursorPosition
 from enterprise_fabric_framework.producer.readers import JdbcReader
 from enterprise_fabric_framework.producer.readers.reader import SourceReaderError
-from enterprise_fabric_framework.producer.writers import DeltaCommitEvidence
 from enterprise_fabric_framework.quality import QualityEvaluation, QualityRunResult
 from enterprise_fabric_framework.reconciliation import ReconciliationResult
 from enterprise_fabric_framework.schema import SchemaValidationResult
@@ -77,17 +76,27 @@ def test_incremental_progress_and_failure_boundaries(reader, failure, caplog):
         )
 
 
-@pytest.mark.parametrize("evidence", ["exact", "unavailable", "disabled"])
-def test_append_is_never_retried_for_missing_commit_evidence(reader, evidence):
+@pytest.mark.parametrize("resolved,status,version", [
+    (0, "AVAILABLE", 0),
+    (9, "AVAILABLE", 9),
+    (LookupError("private driver message"), "UNAVAILABLE", None),
+    (None, "UNAVAILABLE", None),
+    (False, "UNAVAILABLE", None),
+    ("0", "UNAVAILABLE", None),
+    (-1, "UNAVAILABLE", None),
+    (2**63, "UNAVAILABLE", None),
+    (None, "NOT_REQUESTED", None),
+])
+def test_append_is_never_retried_for_missing_commit_evidence(reader, resolved, status, version, caplog):
     prepared = group(execution())
     manager = manager_for(prepared)
     resolver = Mock()
-    if evidence == "disabled":
+    if status == "NOT_REQUESTED":
         manager.build_commit_metadata.return_value = None
-    elif evidence == "unavailable":
-        resolver.resolve.side_effect = LookupError("private driver message")
+    if isinstance(resolved, Exception):
+        resolver.resolve.side_effect = resolved
     else:
-        resolver.resolve.return_value = DeltaCommitEvidence(delta_version=0)
+        resolver.resolve.return_value = resolved
     frame = spark_frame()
     with (
         patch.object(reader, "read_full", return_value=frame),
@@ -98,15 +107,17 @@ def test_append_is_never_retried_for_missing_commit_evidence(reader, evidence):
         ).run_results
     assert result.status == "SUCCEEDED"
     writer.return_value.write.assert_called_once()
-    assert writer.return_value.write.call_args.args[0].user_metadata == manager.build_commit_metadata.return_value
-    if evidence == "disabled":
+    assert writer.return_value.write.call_args.kwargs["user_metadata"] == manager.build_commit_metadata.return_value
+    if status == "NOT_REQUESTED":
         resolver.resolve.assert_not_called()
     else:
         resolver.resolve.assert_called_once_with(frame, "bronze.orders", "fixture-marker")
-    assert result.manifest.commit_evidence_status == {
-        "exact": "AVAILABLE", "unavailable": "UNAVAILABLE", "disabled": "NOT_REQUESTED",
-    }[evidence]
-    assert result.manifest.delta_version == (0 if evidence == "exact" else None)
+    manager.record_bronze_manifest_result.assert_called_once_with(prepared.executions[0], result.manifest)
+    assert result.manifest.commit_evidence_status == status
+    assert result.manifest.delta_version == version
+    expected_ref = f"delta://bronze.orders#{version}" if version is not None else None
+    assert result.manifest.target_commit_ref == expected_ref
+    assert "private driver message" not in caplog.text
 
 
 @pytest.mark.parametrize("stage", ["schema", "quality", "reconciliation"])
@@ -167,7 +178,7 @@ def test_quality_counts_and_publication_gate(reader, case):
         assert outcome.status == result.status == "SUCCEEDED_WITH_WARNINGS"
         assert result.manifest.published_rows == 5
         approved.count.assert_called_once()
-        assert writer.return_value.write.call_args.args[0].dataframe is approved
+        assert writer.return_value.write.call_args.args[0] is approved
         manager.commit_checkpoint.assert_called_once()
     else:
         assert result.error.code == ("BRONZE_QUARANTINE_UNSUPPORTED" if case == "quarantine"

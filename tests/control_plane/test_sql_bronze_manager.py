@@ -10,8 +10,8 @@ from enterprise_fabric_framework.control_plane import LocalDevSqlBronzeControlPl
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.sql_statements import (
     COMMON_SQL_STATEMENTS_DIRECTORY,
 )
-from enterprise_fabric_framework.orchestration.bronze import run_bronze_group
-from enterprise_fabric_framework.producer.contracts import BronzeManifestResult
+from enterprise_fabric_framework.orchestration.bronze import finalize_bronze_group, run_bronze_group
+from enterprise_fabric_framework.producer.contracts import BronzeManifestResult, ProducerRunResult
 from enterprise_fabric_framework.producer.readers import JdbcReader
 from enterprise_fabric_framework.producer.writers import DefaultBronzeWriterResolver
 from tests.helpers import execution, group, spark_frame, sql_manager
@@ -19,7 +19,7 @@ from tests.helpers import execution, group, spark_frame, sql_manager
 
 @pytest.fixture
 def db():
-    cursor = Mock(spec=["execute", "fetchall", "description", "rowcount", "close"])
+    cursor = Mock(spec=["execute", "fetchone", "fetchall", "description", "rowcount", "close"])
     cursor.rowcount = 1
     connection = Mock()
     connection.cursor.return_value = cursor
@@ -98,15 +98,15 @@ def test_manifest_must_match_execution_before_write(db, field):
     cursor.execute.assert_not_called()
 
 
-@pytest.mark.parametrize("claim", [[], [("UNKNOWN",)], [("CLAIMED",), ("CLAIMED",)]])
-def test_invalid_claim_response_rolls_back_before_read(db, claim):
+@pytest.mark.parametrize("response", [[], [("UNKNOWN",)], [("STARTED",), ("STARTED",)]])
+def test_invalid_start_response_rolls_back_before_read(db, response):
     connection, cursor = db
-    cursor.description = (("claim_status",),)
-    cursor.fetchall.return_value = claim
+    cursor.description = (("start_status",),)
+    cursor.fetchall.return_value = response
     reader = JdbcReader(Mock(), url="jdbc:test", username="user", password="fixture")
     with patch.object(reader, "read_batch") as read:
         result, = run_bronze_group(sql_manager(), group(execution()), resolve_reader=lambda _: reader).run_results
-    assert result.error.stage == "CLAIM"
+    assert result.error.stage == "START_TABLE"
     connection.rollback.assert_called_once()
     read.assert_not_called()
 
@@ -126,8 +126,8 @@ def test_custom_profile_and_atomic_audit_through_public_runner(db, tmp_path, fai
             return commands
 
     manager = CompanyManager("Server=fixture", sql_statements_directory=profile)
-    cursor.description = (("claim_status",),)
-    cursor.fetchall.return_value = [("CLAIMED",)]
+    cursor.description = (("start_status",),)
+    cursor.fetchall.return_value = [("STARTED",)]
     reader = JdbcReader(Mock(), url="jdbc:test", username="user", password="private")
 
     def execute(statement, params):
@@ -180,3 +180,150 @@ def test_company_sql_must_project_current_column_names(current, retired):
     with patch.object(manager._sql, "read_consistently", side_effect=lambda load: load(fetch)):
         with pytest.raises(ValueError, match=current):
             manager.load_configurations("daily")
+
+
+def test_load_prepared_execution_uses_company_profile_once(db, tmp_path):
+    connection, cursor = db
+    profile = tmp_path / "company"
+    shutil.copytree(COMMON_SQL_STATEMENTS_DIRECTORY, profile)
+    (profile / "load_prepared_execution.sql").write_text(
+        "EXEC company.load_table :source_to_bronze_config_id, :pipeline_run_id"
+    )
+    manager = LocalDevSqlBronzeControlPlaneManager("Server=fixture", sql_statements_directory=profile)
+    table = execution(
+        features={"staging_root": "Files/batches"},
+        schema_policy=dict(schema_ref="orders", mode="STRICT", columns=[
+            dict(name="id", data_type="long", nullable=False),
+        ]),
+        quality_rules=[dict(rule_id="key", capability_ref="not_null@1", rule_order=0, column_names=["id"])],
+        reconciliation_rules=[dict(rule_id="count", capability_ref="row_count_balance@1", rule_order=0)],
+    )
+    cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",),
+                          ("execution_spec_json",), ("company_column",))
+    cursor.fetchone.side_effect = [("pipeline-42", "orders", table.execution_spec.to_json(), "ignored"), None]
+    assert manager.load_prepared_execution("pipeline-42", "orders") == table
+    cursor.execute.assert_called_once_with("EXEC company.load_table ?, ?", ("orders", "pipeline-42"))
+    connection.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("run,config", [(" ", "orders"), ("pipeline-42", "a" * 129)])
+def test_load_prepared_execution_rejects_invalid_key_before_sql(db, run, config):
+    _, cursor = db
+    with pytest.raises(ValueError):
+        sql_manager().load_prepared_execution(run, config)
+    cursor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("run,config", [("other", "orders"), ("pipeline-42", "other")])
+def test_load_prepared_execution_rejects_wrong_projection(db, run, config):
+    _, cursor = db
+    cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",), ("execution_spec_json",))
+    cursor.fetchone.side_effect = [(run, config, execution().execution_spec.to_json()), None]
+    with pytest.raises(RuntimeError, match="identity mismatch"):
+        sql_manager().load_prepared_execution("pipeline-42", "orders")
+
+
+@pytest.mark.parametrize("payload", [None, "{", '{"source_ref":"private_source"}'])
+def test_load_prepared_execution_rejects_invalid_spec_without_disclosing_it(db, payload):
+    _, cursor = db
+    cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",), ("execution_spec_json",))
+    cursor.fetchone.side_effect = [("pipeline-42", "orders", payload), None]
+    with pytest.raises(ValueError, match="execution_spec_json for pipeline-42/orders") as error:
+        sql_manager().load_prepared_execution("pipeline-42", "orders")
+    assert "private_source" not in str(error.value)
+
+
+@pytest.mark.parametrize("case", ["unknown", "duplicate", "wrong_run", "wrong_config", "wrong_status", "invalid_json"])
+def test_finalize_rejects_incomplete_or_inconsistent_projection_before_writing(db, case):
+    connection, cursor = db
+    table = ProducerRunResult(pipeline_run_id="run", source_to_bronze_config_id="orders", status="SUCCEEDED")
+    cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",), ("status",), ("result_json",))
+    row = ("run", "orders", "SUCCEEDED", table.to_json())
+    cursor.fetchall.return_value = {
+        "unknown": [],
+        "duplicate": [row, row],
+        "wrong_run": [("other", *row[1:])],
+        "wrong_config": [("run", "customers", *row[2:])],
+        "wrong_status": [("run", "orders", "RUNNING", table.to_json())],
+        "invalid_json": [("run", "orders", "SUCCEEDED", "{")],
+    }[case]
+    error = {"unknown": LookupError, "invalid_json": ValueError}.get(case, RuntimeError)
+    with pytest.raises(error, match="run"):
+        finalize_bronze_group(sql_manager(), "run")
+    cursor.execute.assert_called_once()
+    assert cursor.execute.call_args.args[1] == ("run",)
+    connection.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", [
+    "start_table", "load_prepared_execution", "load_table_results", "record_execution_group_result",
+    "record_captured_batch", "load_staging_evidence",
+    "load_schema_result", "load_quality_result", "load_bronze_manifest", "load_reconciliation_result",
+])
+def test_company_profile_requires_all_handoff_operations(tmp_path, operation):
+    profile = tmp_path / "company"
+    shutil.copytree(COMMON_SQL_STATEMENTS_DIRECTORY, profile)
+    (profile / f"{operation}.sql").unlink()
+    with pytest.raises(ValueError, match=operation):
+        LocalDevSqlBronzeControlPlaneManager("Server=fixture", sql_statements_directory=profile)
+
+
+def test_company_finalizer_loads_all_tables_and_writes_one_ordered_group(db, tmp_path):
+    connection, cursor = db
+    profile = tmp_path / "company"
+    shutil.copytree(COMMON_SQL_STATEMENTS_DIRECTORY, profile)
+    (profile / "load_table_results.sql").write_text("EXEC company.list_tables :pipeline_run_id")
+    (profile / "record_execution_group_result.sql").write_text("EXEC company.finish :payload_json")
+    manager = LocalDevSqlBronzeControlPlaneManager("Server=fixture", sql_statements_directory=profile)
+    cursor.description = (("company_time",), ("status",), ("result_json",),
+                          ("source_to_bronze_config_id",), ("pipeline_run_id",))
+    orders = ProducerRunResult(pipeline_run_id="run", source_to_bronze_config_id="orders", status="SUCCEEDED")
+    customers = ProducerRunResult(
+        pipeline_run_id="run", source_to_bronze_config_id="customers", status="SUCCEEDED_WITH_WARNINGS",
+    )
+    cursor.fetchall.return_value = [
+        (None, item.status.value, item.to_json(), item.source_to_bronze_config_id, item.pipeline_run_id)
+        for item in (orders, customers)
+    ]
+
+    outcome = finalize_bronze_group(manager, "run")
+    assert outcome.run_results == (customers, orders)
+    assert outcome.status == "SUCCEEDED_WITH_WARNINGS"
+    assert [call.args for call in cursor.execute.call_args_list] == [
+        ("EXEC company.list_tables ?", ("run",)),
+        ("EXEC company.finish ?", (outcome.to_json(),)),
+    ]
+    connection.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("field", [
+    "pipeline_run_id", "source_to_bronze_config_id", "batch_ref", "staging_root",
+])
+def test_staging_read_rejects_wrong_projection(db, field):
+    _, cursor = db
+    table = execution(features={"staging_root": "Files/stage"})
+    ref = "batch://" + "a" * 64
+    row = dict(
+        pipeline_run_id=table.pipeline_run_id, source_to_bronze_config_id="orders", batch_ref=ref,
+        staging_root="Files/stage", staging_path="Files/stage/orders/pipeline-42/", staging_delta_version=0,
+    )
+    row[field] = "other"
+    cursor.description = tuple((key,) for key in row)
+    cursor.fetchone.side_effect = [tuple(row.values()), None]
+    with pytest.raises(RuntimeError, match="Staging"):
+        sql_manager().load_staging_evidence(table, batch_ref=ref)
+
+
+@pytest.mark.parametrize("field", ["pipeline_run_id", "source_to_bronze_config_id", "batch_ref"])
+def test_reconciliation_read_checks_embedded_identity(db, field):
+    _, cursor = db
+    table = execution()
+    key = dict(pipeline_run_id=table.pipeline_run_id, source_to_bronze_config_id="orders",
+               batch_ref="batch://" + "a" * 64)
+    payload = dict(**key, status="PASSED", passed=True, rule_results=[])
+    payload[field] = payload[field].upper()
+    row = dict(**key, status="RUNNING", result_json=json.dumps(payload))
+    cursor.description = tuple((name,) for name in row)
+    cursor.fetchone.side_effect = [tuple(row.values()), None]
+    with pytest.raises(ValueError, match="another"):
+        sql_manager().load_reconciliation_result(table, batch_ref=key["batch_ref"])

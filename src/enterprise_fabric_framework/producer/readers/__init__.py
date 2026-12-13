@@ -9,7 +9,6 @@ from .postgres_cdc_reader import PostgresCdcReader
 from .sql_server_cdc_reader import SqlServerCdcReader
 from .reader import (
     CapturedBatch,
-    ReadCapabilities,
     SnapshotSourceReader,
     SourceReadEvidence,
     SourceReadResult,
@@ -21,7 +20,6 @@ from .wikimedia_sse_reader import WikimediaSseReader
 
 __all__ = [
     "CapturedBatch",
-    "ReadCapabilities",
     "CitiBikeApiReader",
     "CoinbaseWebSocketReader",
     "DeltaSharingReader",

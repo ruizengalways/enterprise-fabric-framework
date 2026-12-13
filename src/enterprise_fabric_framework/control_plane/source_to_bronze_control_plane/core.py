@@ -11,7 +11,7 @@ from enterprise_fabric_framework.producer.contracts import (
 )
 
 
-class BronzeRunAlreadyClaimedError(RuntimeError):
+class BronzeTableAlreadyStartedError(RuntimeError):
     """The table execution can no longer transition from PREPARED to RUNNING."""
 
 
@@ -112,8 +112,6 @@ def prepare_group(
             if isinstance(configuration, ProducerExecutionSpec)
             else configuration
         )
-        if max(len(spec.source_ref), len(spec.bronze_target)) > 512:
-            raise ValueError("source and Bronze references must be at most 512 characters")
         if source_reader_names is not None and spec.source_reader not in source_reader_names:
             raise ValueError(
                 f"{config_id}: source reader {spec.source_reader!r} is not registered"
@@ -121,17 +119,10 @@ def prepare_group(
         validated[config_id] = spec
 
     pipeline_run_id = f"pipeline-{uuid4().hex}"
-    fabric_context = (
-        orchestration_context
-        if orchestration_context is not None and orchestration_context.orchestrator == "fabric"
-        else None
-    )
     return PreparedExecutionGroup(
         execution_group_id=execution_group_id,
         pipeline_run_id=pipeline_run_id,
         orchestration_context=orchestration_context,
-        fabric_pipeline_run_id=fabric_context.run_id if fabric_context else None,
-        fabric_operation_id=fabric_context.step_run_id if fabric_context else None,
         executions=tuple(
             PreparedBronzeExecution(
                 pipeline_run_id=pipeline_run_id,
@@ -145,6 +136,7 @@ def prepare_group(
 
 def allocation_document(group: PreparedExecutionGroup) -> dict[str, object]:
     context = group.orchestration_context
+    fabric = context if context and context.orchestrator == "fabric" else None
     return {
         "schema_version": group.schema_version,
         "pipeline_run_id": group.pipeline_run_id,
@@ -153,8 +145,8 @@ def allocation_document(group: PreparedExecutionGroup) -> dict[str, object]:
         "orchestrator_run_id": context.run_id if context else None,
         "orchestrator_step_run_id": context.step_run_id if context else None,
         # Retain legacy payload keys for existing company SQL profiles.
-        "fabric_pipeline_run_id": group.fabric_pipeline_run_id,
-        "fabric_operation_id": group.fabric_operation_id,
+        "fabric_pipeline_run_id": fabric.run_id if fabric else None,
+        "fabric_operation_id": fabric.step_run_id if fabric else None,
         "executions": [item.model_dump(mode="json") for item in group.executions],
     }
 

@@ -1,5 +1,6 @@
 """Exercise the operator entry point and the hand-off to Silver preparation."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -31,6 +32,9 @@ def test_parent_routes_only_selected_children_and_uses_exact_upstream(monkeypatc
         upstream_bronze_run_id="existing-bronze" if mode == "silver_only" else None,
     )
     outcome = entry.run_pipeline(request)
+    summary = json.loads(outcome.summary_json())
+    assert summary["silver_preparation"] == outcome.model_dump(mode="json")["silver_preparation"]
+    assert (summary["bronze"] is None) == (mode == "silver_only")
     if mode != "silver_only":
         bronze.assert_called_once_with(execution_group_id=None, source_to_bronze_config_ids=("orders",),
                                        features=BronzeFeatures())
@@ -104,3 +108,36 @@ def test_invalid_pipeline_switches_stop_before_bronze(monkeypatch, options):
         entry.run_pipeline(PipelineRequest(run_mode="bronze_only", execution_group_id="daily"), **options)
     assert "secret" not in str(error.value)
     bronze.assert_not_called()
+
+
+@pytest.mark.parametrize("summary", [False, True])
+def test_parent_output_preserves_failure_exit_and_execution_keys(monkeypatch, capsys, summary):
+    import sys
+
+    from enterprise_fabric_framework.orchestration.parent import PipelineResult
+    from enterprise_fabric_framework.producer.contracts import BronzeRunError
+
+    failed = ProducerRunResult(
+        pipeline_run_id="run", source_to_bronze_config_id="orders", status="FAILED",
+        error=BronzeRunError(code="READ_FAILED", stage="READ_SOURCE", evidence_ref="audit://private"),
+        evidence_refs=("audit://details",),
+    )
+    group = ExecutionGroupResult(pipeline_run_id="run", status="PARTIAL_FAILURE", run_results=(failed,))
+    monkeypatch.setattr(entry, "ingest_postgresql", Mock(return_value=group))
+    monkeypatch.setattr(entry, "load_environment", Mock())
+    monkeypatch.setattr(entry, "os", Mock(environ={}))
+    args = ["job.py", "--bronze-config-ids", '["orders"]']
+    monkeypatch.setattr(sys, "argv", args + (["--summary"] if summary else []))
+    with pytest.raises(SystemExit) as exit_info:
+        entry.cli()
+    assert exit_info.value.code == 1
+    output = capsys.readouterr().out.strip()
+    if summary:
+        assert json.loads(output)["bronze"] == {
+            "pipeline_run_id": "run", "status": "PARTIAL_FAILURE",
+            "tables": [{"source_to_bronze_config_id": "orders", "status": "FAILED",
+                        "error": {"code": "READ_FAILED", "stage": "READ_SOURCE", "retryable": False}}],
+        }
+        assert "audit://" not in output
+    else:
+        assert PipelineResult.from_json(output).bronze == group

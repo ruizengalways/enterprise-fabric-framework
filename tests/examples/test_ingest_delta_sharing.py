@@ -82,7 +82,7 @@ def test_selected_readers_run_through_main(launcher, monkeypatch, mixed, capsys)
     assert "private" not in result.to_json() + capsys.readouterr().out
 
 
-def test_missing_selected_binding_blocks_all_claims(launcher):
+def test_missing_selected_binding_blocks_all_starts(launcher):
     env, factory, _ = launcher
     env["DELTA_SHARING_PROFILE"] = "/profile"
     manager = factory.return_value = manager_for(group(
@@ -90,5 +90,5 @@ def test_missing_selected_binding_blocks_all_claims(launcher):
     ))
     result = entry.main()
     assert [r.status for r in result.run_results] == ["DEFERRED", "FAILED"]
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
     manager.record_execution_group_result.assert_called_once_with(result)

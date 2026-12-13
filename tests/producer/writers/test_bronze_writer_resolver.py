@@ -7,9 +7,7 @@ from types import ModuleType
 
 import pytest
 
-from enterprise_fabric_framework.producer.writers.base import BronzeWriteRequest
 from enterprise_fabric_framework.producer.writers import (
-    DeltaCommitEvidence,
     DefaultBronzeWriterResolver,
     DeltaEventLogWriter,
     DeltaSnapshotWriter,
@@ -60,15 +58,8 @@ class _DataFrame:
 
 @pytest.mark.parametrize("writer_type", (DeltaEventLogWriter, DeltaSnapshotWriter))
 def test_delta_writer_appends_without_metadata_or_control_plane_identity(writer_type) -> None:
-    assert set(BronzeWriteRequest.__dataclass_fields__) == {
-        "dataframe",
-        "target_table",
-        "user_metadata",
-    }
     dataframe = _DataFrame()
-    result = writer_type().write(
-        BronzeWriteRequest(dataframe=dataframe, target_table="bronze.actual_execution_target")
-    )
+    result = writer_type().write(dataframe, target_table="bronze.actual_execution_target")
 
     assert result is None
     assert dataframe.write.options == []
@@ -83,11 +74,7 @@ def test_delta_writer_forwards_supplied_metadata_unchanged() -> None:
     )
 
     DeltaEventLogWriter().write(
-        BronzeWriteRequest(
-            dataframe=dataframe,
-            target_table="bronze.actual_execution_target",
-            user_metadata=metadata,
-        )
+        dataframe, target_table="bronze.actual_execution_target", user_metadata=metadata,
     )
 
     assert dataframe.write.options == [("userMetadata", metadata)]
@@ -104,11 +91,6 @@ def test_spark_commit_evidence_requires_one_exact_metadata_match(monkeypatch) ->
         def col(name):
             assert name == "userMetadata"
             return Column()
-
-    class Row:
-        def asDict(self, *, recursive):
-            assert recursive is True
-            return {"version": 9}
 
     class History:
         def __init__(self, rows):
@@ -145,21 +127,21 @@ def test_spark_commit_evidence_requires_one_exact_metadata_match(monkeypatch) ->
     monkeypatch.setitem(sys.modules, "pyspark", pyspark_module)
     monkeypatch.setitem(sys.modules, "pyspark.sql", sql_module)
     metadata = '{"operation_marker":"unique-1"}'
-    dataframe = DataFrame([Row()])
+    dataframe = DataFrame([{"version": 9}])
 
     assert SparkDeltaCommitEvidenceResolver().resolve(
         dataframe,
         "bronze.actual_execution_target",
         metadata,
-    ) == DeltaCommitEvidence(delta_version=9)
+    ) == 9
     assert dataframe.sparkSession.statements == [
         "DESCRIBE HISTORY `bronze`.`actual_execution_target`"
     ]
 
-    duplicate = DataFrame([Row(), Row()])
-    with pytest.raises(LookupError, match="exactly one"):
-        SparkDeltaCommitEvidenceResolver().resolve(
-            duplicate,
-            "bronze.actual_execution_target",
-            metadata,
-        )
+    for matches in ([], [{"version": 9}, {"version": 10}]):
+        with pytest.raises(LookupError, match="exactly one"):
+            SparkDeltaCommitEvidenceResolver().resolve(
+                DataFrame(matches),
+                "bronze.actual_execution_target",
+                metadata,
+            )

@@ -5,10 +5,10 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from examples import ingest_postgresql_to_bronze as launcher
+from examples.source_to_bronze.postgresql_single_activity import ingest_postgresql_to_bronze as launcher
 from enterprise_fabric_framework.orchestration import bronze as runner
 from enterprise_fabric_framework.control_plane import (
-    BronzeRunAlreadyClaimedError,
+    BronzeTableAlreadyStartedError,
     LocalDevSqlBronzeControlPlaneManager,
     build_source_to_bronze_control_manager,
 )
@@ -85,6 +85,13 @@ def test_preparation_rejects_empty_configurations_before_connecting():
     ("lineage", "expected"),
     [
         ({}, (None, None, None)),
+        ({"fabric_pipeline_run_id": "pipeline-123"}, ("fabric", "pipeline-123", None)),
+        (
+            {"orchestration_context": OrchestrationContext(
+                orchestrator="fabric", run_id="pipeline-123", step_run_id="activity-456",
+            )},
+            ("fabric", "pipeline-123", "activity-456"),
+        ),
         (
             {"fabric_pipeline_run_id": "pipeline-123", "fabric_operation_id": "activity-456"},
             ("fabric", "pipeline-123", "activity-456"),
@@ -153,8 +160,21 @@ def test_preparation_keeps_loaded_selection_and_parameters(configuration_row, li
         assert prepared.orchestration_context == OrchestrationContext(
             orchestrator=expected[0], run_id=expected[1], step_run_id=expected[2],
         )
-    assert payload["fabric_pipeline_run_id"] == lineage.get("fabric_pipeline_run_id")
-    assert payload["fabric_operation_id"] == lineage.get("fabric_operation_id")
+    saved = json.loads(prepared.to_json())
+    assert "fabric_pipeline_run_id" not in saved
+    assert "fabric_operation_id" not in saved
+    assert PreparedExecutionGroup.from_json(prepared.to_json()) == prepared
+    legacy = {
+        "fabric_pipeline_run_id": expected[1] if expected[0] == "fabric" else None,
+        "fabric_operation_id": expected[2] if expected[0] == "fabric" else None,
+    }
+    assert {key: payload[key] for key in legacy} == legacy
+    assert PreparedExecutionGroup.from_json(json.dumps(saved | legacy)) == prepared
+    if expected[0] == "fabric":
+        assert PreparedExecutionGroup.from_json(json.dumps(saved | legacy | {"orchestration_context": None})) == prepared
+    if expected[0]:
+        with pytest.raises(ValueError, match="conflicting"):
+            PreparedExecutionGroup.from_json(json.dumps(saved | {"fabric_pipeline_run_id": "different"}))
     assert payload["executions"] == [item.model_dump(mode="json") for item in prepared.executions]
     assert {
         item.source_to_bronze_config_id: item.execution_spec.bronze_target
@@ -290,7 +310,7 @@ def test_postgres_entrypoint_uses_the_configured_sql_backend(postgres_launcher, 
         ),
     ],
 )
-def test_group_preflight_blocks_all_claims_when_second_table_is_misconfigured(
+def test_group_preflight_blocks_all_starts_when_second_table_is_misconfigured(
     postgres_launcher, invalid_config, error_code, detail, caplog,
 ):
     manager, sql, spark = postgres_launcher
@@ -310,7 +330,7 @@ def test_group_preflight_blocks_all_claims_when_second_table_is_misconfigured(
         "DEV_LOCAL_SQL", "Server=localhost",
         sql_statements_directory=str(COMMON_SQL_STATEMENTS_DIRECTORY),
     )
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
     manager.fetch_source_checkpoint.assert_not_called()
     manager.record_execution_group_result.assert_called_once_with(outcome)
     assert [call.args[0] for call in manager.record_bronze_run_result.call_args_list] == [deferred, failed]
@@ -363,12 +383,12 @@ def test_postgres_entrypoint_skips_configured_checks_with_environment_switches(
     assert result.reconciliation.status == "SKIPPED"
     assert result.reconciliation.passed
     assert result.reconciliation.rule_results == ()
-    assert resolve_writer.return_value.write.call_args.args[0].dataframe is dataframe
+    assert resolve_writer.return_value.write.call_args.args[0] is dataframe
     dataframe.count.assert_called_once_with()
     dataframe.unpersist.assert_called_once_with(blocking=False)
 
     manager.record_bronze_manifest_result.assert_called_once_with(execution, result.manifest)
-    started = call.mark_bronze_run_running(
+    started = call.start_table(
         pipeline_run_id="run-1", source_to_bronze_config_id="orders", requires_checkpoint=mode == "INCREMENTAL",
     )
     assert started in manager.mock_calls
@@ -434,20 +454,21 @@ def test_watermark_records_checks_and_preserves_publication_on_checkpoint_failur
     assert manager.commit_checkpoint.call_args.kwargs["batch_ref"] == result.manifest.batch_ref
     writer.write.assert_called_once()
     dataframe.unpersist.assert_called_once()
-    manager.mark_bronze_run_running.assert_called_once_with(
+    manager.start_table.assert_called_once_with(
         pipeline_run_id=execution.pipeline_run_id, source_to_bronze_config_id="orders", requires_checkpoint=True,
     )
     manager.record_bronze_run_result.assert_called_once_with(result)
 
 
-def test_postgres_entrypoint_does_not_persist_a_duplicate_claim(postgres_launcher):
+def test_postgres_entrypoint_does_not_persist_a_duplicate_start(postgres_launcher, caplog):
     manager, sql, spark = postgres_launcher
     configure_group(manager, postgres_execution("orders"))
-    manager.mark_bronze_run_running.side_effect = BronzeRunAlreadyClaimedError()
+    manager.start_table.side_effect = BronzeTableAlreadyStartedError()
 
-    with pytest.raises(BronzeRunAlreadyClaimedError):
+    with pytest.raises(BronzeTableAlreadyStartedError):
         launcher.main()
 
+    assert "stage=START_TABLE status=FAILED code=ALREADY_STARTED" in caplog.text
     manager.fetch_source_checkpoint.assert_not_called()
     manager.record_bronze_run_result.assert_not_called()
     manager.record_execution_group_result.assert_not_called()
@@ -506,12 +527,12 @@ def test_load_freezes_only_enabled_modules_for_watermark(configuration_row):
     assert saved["reader_options"]["cursor_column"] == "updated_at"
 
 
-def test_missing_enabled_schema_fails_whole_group_before_claim(postgres_launcher):
+def test_missing_enabled_schema_fails_whole_group_before_start(postgres_launcher):
     manager, _, _ = postgres_launcher
     configure_group(manager, postgres_execution("valid"), postgres_execution("missing", schema_policy=None))
     result = launcher.main()
     assert [table.status for table in result.run_results] == ["DEFERRED", "FAILED"]
-    manager.mark_bronze_run_running.assert_not_called()
+    manager.start_table.assert_not_called()
     manager.fetch_source_checkpoint.assert_not_called()
 
 
@@ -545,7 +566,7 @@ def test_watermark_with_only_dq_consumes_checked_frame_and_reuses_counts(postgre
     assert result.status == "SUCCEEDED"
     assert result.manifest.published_rows == 3
     assert result.reconciliation.status == "SKIPPED"
-    assert writer.return_value.write.call_args.args[0].dataframe is evaluation.valid_dataframe
+    assert writer.return_value.write.call_args.args[0] is evaluation.valid_dataframe
     frame.count.assert_not_called()
     schema.assert_not_called()
     recon.assert_not_called()

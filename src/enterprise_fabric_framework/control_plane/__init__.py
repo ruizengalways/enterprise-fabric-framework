@@ -3,7 +3,7 @@
 from .bronze_to_silver_control_plane import SilverControlPlaneManager
 from .source_to_bronze_control_plane import (
     BronzeControlPlaneManager,
-    BronzeRunAlreadyClaimedError,
+    BronzeTableAlreadyStartedError,
     FabricLocalDevSqlBronzeControlPlaneManager,
     FabricNotebookSqlBronzeControlPlaneManager,
     CheckpointVersionConflictError,
@@ -14,7 +14,7 @@ from .sql_executor import SqlCommand, SqlExecutor
 
 __all__ = [
     "BronzeControlPlaneManager",
-    "BronzeRunAlreadyClaimedError",
+    "BronzeTableAlreadyStartedError",
     "FabricLocalDevSqlBronzeControlPlaneManager",
     "FabricNotebookSqlBronzeControlPlaneManager",
     "CheckpointVersionConflictError",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from enterprise_fabric_framework.utils import quote_spark_relation
@@ -12,11 +11,6 @@ if TYPE_CHECKING:
     from pyspark.sql import DataFrame
 else:
     DataFrame = Any
-
-
-@dataclass(frozen=True, slots=True)
-class DeltaCommitEvidence:
-    delta_version: int
 
 
 class DeltaCommitEvidenceResolver(ABC):
@@ -28,7 +22,8 @@ class DeltaCommitEvidenceResolver(ABC):
         dataframe: DataFrame,
         target_table: str,
         user_metadata: str,
-    ) -> DeltaCommitEvidence:
+    ) -> int:
+        """Return the unique commit version, including zero, or raise if unavailable."""
         raise NotImplementedError
 
 
@@ -40,7 +35,7 @@ class SparkDeltaCommitEvidenceResolver(DeltaCommitEvidenceResolver):
         dataframe: DataFrame,
         target_table: str,
         user_metadata: str,
-    ) -> DeltaCommitEvidence:
+    ) -> int:
         spark = getattr(dataframe, "sparkSession", None)
         if spark is None:
             raise RuntimeError("DataFrame does not expose its SparkSession for commit evidence")
@@ -56,12 +51,10 @@ class SparkDeltaCommitEvidenceResolver(DeltaCommitEvidenceResolver):
             raise LookupError(
                 "exactly one Delta history entry must match the supplied userMetadata"
             )
-        values = rows[0].asDict(recursive=True)
-        return DeltaCommitEvidence(delta_version=int(values["version"]))
+        return rows[0]["version"]
 
 
 __all__ = [
-    "DeltaCommitEvidence",
     "DeltaCommitEvidenceResolver",
     "SparkDeltaCommitEvidenceResolver",
 ]

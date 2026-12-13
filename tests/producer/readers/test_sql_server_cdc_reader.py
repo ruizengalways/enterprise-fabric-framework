@@ -34,7 +34,7 @@ def _positions(minimum: int, maximum: int, next_position: int, identity: str = "
 
 def _plan(reader, position=None, *, instance="dbo_customer"):
     config = SourceReadConfig(source_ref=instance, read_mode="INCREMENTAL", reader_options={"cursor_policy": "LSN"})
-    assert reader.validate_config(config, schema_policy=None).requires_checkpoint
+    assert reader.validate_config(config, schema_policy=None) is True
     return reader.plan_read(config, position=position, started_at=datetime.now(UTC))
 
 

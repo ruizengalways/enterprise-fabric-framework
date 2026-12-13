@@ -21,7 +21,6 @@ from enterprise_fabric_framework.producer.contracts import (
 from enterprise_fabric_framework.producer.readers.reader import DataFrame
 from enterprise_fabric_framework.producer.writers import (
     BronzeWriter,
-    BronzeWriteRequest,
     DeltaCommitEvidenceResolver,
 )
 from enterprise_fabric_framework.quality import (
@@ -31,7 +30,6 @@ from enterprise_fabric_framework.quality import (
 )
 from enterprise_fabric_framework.reconciliation import (
     ReconciliationEvaluator,
-    ReconciliationEvidence,
     ReconciliationResult,
     ReconciliationStatus,
 )
@@ -127,9 +125,7 @@ def publish_bronze(
     if user_metadata is not None and not isinstance(user_metadata, str):
         raise TypeError("user_metadata must be a string or None")
     target = execution.execution_spec.bronze_target
-    writer.write(
-        BronzeWriteRequest(dataframe=publication.dataframe, target_table=target, user_metadata=user_metadata),
-    )
+    writer.write(publication.dataframe, target_table=target, user_metadata=user_metadata)
 
     delta_version = None
     evidence_status = CommitEvidenceStatus.NOT_REQUESTED
@@ -137,14 +133,16 @@ def publish_bronze(
         evidence_status = CommitEvidenceStatus.UNAVAILABLE
         if commit_evidence_resolver is not None:
             try:
-                evidence = commit_evidence_resolver.resolve(publication.dataframe, target, user_metadata)
+                version = commit_evidence_resolver.resolve(publication.dataframe, target, user_metadata)
+                if type(version) is not int or not 0 <= version < 2**63:
+                    raise ValueError("Delta commit version must be a nonnegative SQL bigint")
             except Exception as error:
                 LOGGER.warning(
                     "Bronze append completed, with commit evidence unavailable for %s (%s)",
                     execution.pipeline_run_id, type(error).__name__,
                 )
             else:
-                delta_version = evidence.delta_version
+                delta_version = version
                 evidence_status = CommitEvidenceStatus.AVAILABLE
 
     return BronzeManifestResult(
@@ -179,20 +177,20 @@ def reconcile(
     if not execution.execution_spec.features.reconciliation:
         return ReconciliationResult(
             pipeline_run_id=run_id, source_to_bronze_config_id=config_id,
-            status=ReconciliationStatus.SKIPPED, passed=True, rule_results=(),
+            status=ReconciliationStatus.SKIPPED, rule_results=(),
         )
     if evaluator is None:
         raise ProducerRuntimeError("MISSING_POLICY_EVALUATOR", "RECONCILE", retryable=False)
+    manifest = BronzeManifestResult.model_validate(manifest)
     result = evaluator.evaluate(
-        ReconciliationEvidence(
-            input_rows=manifest.selected_rows,
-            output_rows=manifest.published_rows,
-            rejected_rows=manifest.rejected_rows,
-            input_ref=manifest.batch_ref,
-            output_ref=manifest.target_commit_ref,
-        ),
         run_id=run_id,
+        input_rows=manifest.selected_rows,
+        output_rows=manifest.published_rows,
+        rejected_rows=manifest.rejected_rows,
     )
+    result = ReconciliationResult.model_validate(result)
+    if result.status is ReconciliationStatus.SKIPPED:
+        raise ProducerRuntimeError("UNEXPECTED_RECONCILIATION_SKIP", "RECONCILE", retryable=False)
     if result.pipeline_run_id != run_id or result.source_to_bronze_config_id not in (None, config_id):
         raise ProducerRuntimeError("RECONCILIATION_EVIDENCE_IDENTITY_MISMATCH", "RECONCILE", retryable=False)
     return result.model_copy(update={"source_to_bronze_config_id": config_id})

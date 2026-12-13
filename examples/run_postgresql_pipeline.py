@@ -8,7 +8,7 @@ from functools import partial
 from enterprise_fabric_framework.control_plane import SilverControlPlaneManager
 from enterprise_fabric_framework.orchestration.parent import PipelineRequest, PipelineResult, run_parent
 from enterprise_fabric_framework.utils.environment import load_environment
-from examples.ingest_postgresql_to_bronze import bronze_features, ingest_postgresql
+from examples.source_to_bronze.postgresql_single_activity.ingest_postgresql_to_bronze import bronze_features, ingest_postgresql
 
 
 def run_pipeline(
@@ -73,11 +73,13 @@ def cli() -> None:
     parser.add_argument("--silver-config-ids", type=config_ids, default=env.get("BRONZE_TO_SILVER_CONFIG_IDS"))
     parser.add_argument("--upstream-bronze-run-id", default=env.get("UPSTREAM_BRONZE_RUN_ID"))
     parser.add_argument("--staging-root", help="Spark-accessible staging directory without credentials")
+    parser.add_argument("--summary", action="store_true", help="print Bronze execution keys and outcomes only")
     args = vars(parser.parse_args())
+    summary = args.pop("summary")
     overrides = {field: args.pop(field) for field in feature_flags.values() if field in args}
     root = args.pop("staging_root")
     result = run_pipeline(PipelineRequest.model_validate(args), staging_root=root, **overrides)
-    print(result.to_json())
+    print(result.summary_json() if summary else result.to_json())
     if result.bronze and result.bronze.status in ("PARTIAL_FAILURE", "DEFERRED"):
         raise SystemExit(1)
 

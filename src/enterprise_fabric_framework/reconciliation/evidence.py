@@ -1,12 +1,11 @@
-"""Bounded reconciliation inputs and evaluation outcomes."""
+"""Bounded reconciliation outcomes."""
 
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import ConfigDict, Field
-from pydantic.dataclasses import dataclass
+from pydantic import ConfigDict, Field, model_validator
 
 from enterprise_fabric_framework.contracts import EvidenceRef, JsonContract
 
@@ -20,17 +19,6 @@ class ReconciliationStatus(StrEnum):
     SKIPPED = "SKIPPED"
 
 
-@dataclass(frozen=True, kw_only=True, config=ConfigDict(extra="forbid"))
-class ReconciliationEvidence:
-    """Inputs to one evaluator call."""
-
-    input_rows: int | None = Field(default=None, ge=0)
-    output_rows: int | None = Field(default=None, ge=0)
-    rejected_rows: int | None = Field(default=0, ge=0)
-    input_ref: EvidenceRef | None = None
-    output_ref: EvidenceRef | None = None
-
-
 class ReconciliationRuleResult(JsonContract):
     schema_version: Literal[1] = 1
     rule_id: str = Field(min_length=1)
@@ -42,13 +30,23 @@ class ReconciliationRuleResult(JsonContract):
 
 
 class ReconciliationResult(JsonContract):
+    model_config = ConfigDict(revalidate_instances="always")
+
     schema_version: Literal[1] = 1
     pipeline_run_id: str = Field(min_length=1)
     source_to_bronze_config_id: str | None = None
-    passed: bool
     status: ReconciliationStatus
+    passed: bool = Field(default_factory=lambda data: data["status"] is not ReconciliationStatus.FAILED)
     rule_results: tuple[ReconciliationRuleResult, ...]
     evidence_ref: EvidenceRef | None = None
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> Self:
+        if self.passed == self.has_critical_failure:
+            raise ValueError("passed must agree with reconciliation status")
+        if self.status is ReconciliationStatus.SKIPPED and self.rule_results:
+            raise ValueError("skipped reconciliation cannot have rule results")
+        return self
 
     @property
     def has_warnings(self) -> bool:
@@ -61,7 +59,6 @@ class ReconciliationResult(JsonContract):
 
 __all__ = [
     "ReconciliationStatus",
-    "ReconciliationEvidence",
     "ReconciliationRuleResult",
     "ReconciliationResult",
 ]

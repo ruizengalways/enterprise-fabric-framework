@@ -1,7 +1,7 @@
 """Source-to-Bronze SQL control-plane managers."""
 
 from .base import BronzeControlPlaneManager
-from .core import BronzeRunAlreadyClaimedError, CheckpointVersionConflictError
+from .core import BronzeTableAlreadyStartedError, CheckpointVersionConflictError
 from .manager_builder import build_source_to_bronze_control_manager
 from .managers import (
     FabricLocalDevSqlBronzeControlPlaneManager,
@@ -11,7 +11,7 @@ from .managers import (
 
 __all__ = [
     "BronzeControlPlaneManager",
-    "BronzeRunAlreadyClaimedError",
+    "BronzeTableAlreadyStartedError",
     "FabricLocalDevSqlBronzeControlPlaneManager",
     "FabricNotebookSqlBronzeControlPlaneManager",
     "LocalDevSqlBronzeControlPlaneManager",

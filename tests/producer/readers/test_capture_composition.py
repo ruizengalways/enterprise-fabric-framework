@@ -31,7 +31,9 @@ def test_timestamp_readers_pin_and_read_the_same_interval(monkeypatch, sharing):
             "lookback_seconds": 300,
         },
     )
-    assert reader.validate_config(config, schema_policy=None).requires_checkpoint
+    snapshot = SourceReadConfig(source_ref=config.source_ref, read_mode="FULL")
+    assert reader.validate_config(snapshot, schema_policy=None) is False
+    assert reader.validate_config(config, schema_policy=None) is True
     committed = CursorPosition(
         schema_ref="cursor.timestamp_watermark@1", payload={"watermark": "2026-12-12T10:00:00Z"},
     )

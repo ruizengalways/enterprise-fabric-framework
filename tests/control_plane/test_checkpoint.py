@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from enterprise_fabric_framework.control_plane import (
-    BronzeRunAlreadyClaimedError,
+    BronzeTableAlreadyStartedError,
     CheckpointVersionConflictError,
     LocalDevSqlBronzeControlPlaneManager,
     build_source_to_bronze_control_manager,
@@ -44,20 +44,20 @@ def sql_manager():
     return manager, connection, cursor
 
 
-@pytest.mark.parametrize("claim_status", ["CLAIMED", "ALREADY_CLAIMED"])
-def test_mark_running_records_capabilities_and_rejects_duplicate(sql_manager, claim_status):
+@pytest.mark.parametrize("start_status", ["STARTED", "ALREADY_STARTED"])
+def test_start_table_records_checkpoint_requirement_and_rejects_duplicate(sql_manager, start_status):
     manager, connection, cursor = sql_manager
-    cursor.description = (("claim_status",),)
-    cursor.fetchall.return_value = [(claim_status,)]
+    cursor.description = (("start_status",),)
+    cursor.fetchall.return_value = [(start_status,)]
     identity = {"pipeline_run_id": "run-1", "source_to_bronze_config_id": "orders"}
 
-    if claim_status == "ALREADY_CLAIMED":
-        with pytest.raises(BronzeRunAlreadyClaimedError):
-            manager.mark_bronze_run_running(**identity, requires_checkpoint=True)
+    if start_status == "ALREADY_STARTED":
+        with pytest.raises(BronzeTableAlreadyStartedError):
+            manager.start_table(**identity, requires_checkpoint=True)
         connection.commit.assert_not_called()
         connection.rollback.assert_called_once()
     else:
-        manager.mark_bronze_run_running(**identity, requires_checkpoint=True)
+        manager.start_table(**identity, requires_checkpoint=True)
         connection.commit.assert_called_once()
 
     statement, parameters = cursor.execute.call_args.args

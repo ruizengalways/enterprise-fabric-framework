@@ -7,7 +7,6 @@ from .evaluation import (
     RowCountReconciliationRule,
 )
 from .evidence import (
-    ReconciliationEvidence,
     ReconciliationResult,
     ReconciliationRuleResult,
     ReconciliationStatus,
@@ -29,7 +28,6 @@ __all__ = [
     "FrozenReconciliationRule",
     "ReconciliationEvaluator",
     "ReconciliationEvaluatorResolver",
-    "ReconciliationEvidence",
     "ReconciliationFailureAction",
     "ReconciliationResult",
     "ReconciliationRule",

@@ -1,10 +1,31 @@
 # Source-to-Bronze producer
 
-The [PostgreSQL entry point](../../examples/ingest_postgresql_to_bronze.py) shows the full JDBC to
+The [PostgreSQL entry point](../../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py) shows the full JDBC to
 Bronze flow. It loads enabled configurations, starts Spark, allocates the Run, and preflights every
-selected table. It then claims and processes each table in an explicit loop and records the group
+selected table. It then starts and processes each table in an explicit loop and records the group
 result. The entry point chooses its SQL backend using `CONTROL_PLANE_MODE`. Selection and allocation follow the
 [Bronze control-plane contract](SOURCE_TO_BRONZE_CONTROL_PLANE.md).
+
+## Paired examples and shared backend
+
+Provide two versions of each Source-to-Bronze ingestion example under
+`examples/source_to_bronze/`. Use the [PostgreSQL pair](../../examples/source_to_bronze/README.md)
+as the reference for new sources.
+
+| Directory | Entry point | Data handoff |
+|---|---|---|
+| `<source>_single_activity/` | Show the entire workflow in one session, including checks, SQL writes and failure gates. | Share the Spark frame within the session. Staging is optional. |
+| `<source>_multi_activity/` | Show each independently runnable stage and the order in which the scheduler invokes it. | Pass execution keys and the batch reference. Restore SQL evidence and the pinned staging Delta version. |
+
+Both versions must use the same backend in `src/enterprise_fabric_framework/`. Share the
+reader, writer, validators, evaluators, control-plane manager, SQL profile, evidence contracts
+and checkpoint rules. Keep orchestration and session setup visible in each template. Implement
+business rules once in the backend and keep the two entry points independent of each other.
+
+Verify both public entry points against equivalent source data, initial checkpoints and
+feature settings, using isolated targets and control state. Compare published rows, check
+outcomes, failure gates and checkpoint progress. Run IDs, task timings and storage paths
+may differ. See the [local verification steps](../operations/FABRIC_UAT.md#batch-reader-cutover-acceptance).
 
 ## Run the PostgreSQL entry point
 
@@ -37,6 +58,32 @@ The CLI defaults to `bronze_only`. It prints JSON and exits unsuccessfully for a
 or deferred Bronze outcome. The notebook caller uses the returned Bronze group status to route
 success or failure. The optional CLI switches `--no-schema`, `--no-data-quality` and
 `--no-reconciliation` disable their respective modules.
+
+### Compact parent output
+
+Use `--summary` on the parent CLI or `result.summary_json()` in a notebook when the next
+activity only needs routing information. The default CLI output and `result.to_json()`
+retain the full version 1 result. Both modes use the same exit codes and leave any Silver
+preparation unchanged.
+
+The summary contains `bronze.pipeline_run_id`, the group status and `bronze.tables` in
+execution order. Each entry includes the configuration ID, status and, on error, the stage,
+code and retry flag. Use the run and configuration IDs to retrieve the full results from the
+[control manager](SOURCE_TO_BRONZE_CONTROL_PLANE.md#group-finalization) after finalization.
+
+```python
+import json
+
+group = json.loads(result.summary_json())["bronze"]
+if group is not None:
+    rows = manager.load_table_results(group["pipeline_run_id"])
+    by_id = {row.source_to_bronze_config_id: row for row in rows}
+    for table in group["tables"]:
+        full_result = by_id[table["source_to_bronze_config_id"]]
+```
+
+Keep the full document for `PipelineResult.from_json()` and replay. The summary omits stage
+evidence and is only an operator view. SQL continues to verify the full group payload.
 
 ## Launcher settings
 
@@ -101,6 +148,27 @@ after failure. Deployment owns retention and cleanup. Preserve versions needed f
 Staging freezes the captured batch for downstream work. JDBC planning still requires the
 [table reader guarantees](#table-reader-guarantees).
 
+### Reopen a captured staging batch
+
+For a read-only inspection in another Spark session, use the execution keys and the original
+`batch_ref` from capture or the manifest. The session needs access to the same storage.
+
+```python
+from enterprise_fabric_framework.producer.staging import read_staged_batch
+
+execution = manager.load_prepared_execution(pipeline_run_id, source_to_bronze_config_id)
+path, version = manager.load_staging_evidence(execution, batch_ref=batch_ref)
+frame = read_staged_batch(
+    spark, execution, batch_ref=batch_ref, staging_path=path, staging_delta_version=version,
+)
+```
+
+The manager checks the [registered staging evidence](SOURCE_TO_BRONZE_CONTROL_PLANE.md#staging-evidence).
+Spark verifies `userMetadata` on the registered commit and opens that version with `versionAsOf`,
+even when a newer commit exists. If evidence, history or files are missing or inconsistent,
+stop and investigate. These calls never replace staging, read the source again, append to Bronze
+or advance a checkpoint.
+
 ### Fabric dotenv settings
 
 [`.env.example`](../../.env.example) lists the settings for a Fabric entry point. A deployment
@@ -109,7 +177,7 @@ can use it when moving the local stages into a Fabric Activity. Install the `loc
 
 ## Public runtime
 
-Read `ingest_postgresql()` in the [PostgreSQL example](../../examples/ingest_postgresql_to_bronze.py)
+Read `ingest_postgresql()` in the [PostgreSQL example](../../examples/source_to_bronze/postgresql_single_activity/ingest_postgresql_to_bronze.py)
 for the group loop, then read `_ingest_table()` for the calls in execution order.
 Group preflight validates every table before any table starts. When it fails, the launcher records
 the failing configurations as `FAILED` and their peers as `DEFERRED`.
@@ -125,6 +193,37 @@ For a single preflighted table, call `run_bronze_table(manager, execution, compo
 The caller records the returned table result and collects it for group finalization. A duplicate
 start raises without replacing the original result. Callers migrating from `ProducerRuntime.run`
 can also invoke the individual stage functions directly with their bound components.
+
+### Bronze writer interface
+
+`publish_bronze` calls the bound writer once with the Spark DataFrame approved for publication.
+
+```python
+writer.write(df, target_table=target, user_metadata=marker)
+```
+
+Custom writers implement `write(self, df, *, target_table: str, user_metadata: str | None = None) -> None`.
+Validate the target during preflight with `validate_target(target_table)`. Append to the supplied
+table and pass any marker unchanged to Delta as `userMetadata`. Return only after the append
+completes. Propagate write failures to the caller.
+
+When upgrading, replace calls that construct `BronzeWriteRequest` or use `write_bronze()` with
+the direct call above. Both names have been removed from the package.
+
+### Bronze commit evidence
+
+After the append, `SparkDeltaCommitEvidenceResolver` matches the writer's `userMetadata`
+against exactly one Delta history entry. Custom implementations of
+`DeltaCommitEvidenceResolver.resolve(dataframe, target_table, user_metadata)` now return the
+version directly as a Python `int`. Remove imports of `DeltaCommitEvidence` and raise an
+exception if the commit cannot be identified.
+
+The [manifest](SOURCE_TO_BRONZE_CONTROL_PLANE.md#control-bronze-manifest) records
+`commit_evidence_status` in its JSON. A nonnegative version that fits SQL `bigint`, including
+zero, records `AVAILABLE` with the version and commit reference. Without a metadata marker,
+the runtime skips lookup and records `NOT_REQUESTED`. With a marker, a missing resolver,
+failed lookup or invalid version records `UNAVAILABLE`. In the latter two states the version
+and commit reference remain null. An evidence lookup failure never repeats the append.
 
 ### Following a run in the logs
 
@@ -163,19 +262,80 @@ tasks where the deployment needs independent scheduling, permissions, or inspect
 | Boundary | Calls in the example | Handoff in a split deployment |
 |---|---|---|
 | Prepare and preflight once | `load_configurations`, `prepare_execution`, `preflight_bronze_group` | Pass one item per prepared table into the loop after the entire group passes. If preflight fails, record the group and table outcomes and skip the loop. |
-| Start and capture | `mark_bronze_run_running`, `fetch_source_checkpoint` when required, `plan_read`, `pin_read_plan`, `read_batch`, `stage_batch`, `record_captured_batch` | Materialize the captured Spark frame in run-scoped staging Delta. Record the candidate position after staging succeeds. Pass the `batch_ref`, staging relation, and Delta version. |
+| Start and capture | [`start_table`](SOURCE_TO_BRONZE_CONTROL_PLANE.md#starting-a-table), `fetch_source_checkpoint` when required, `plan_read`, `pin_read_plan`, `read_batch`, `stage_batch`, `record_captured_batch` | Materialize the captured Spark frame in run-scoped staging Delta. Record the candidate position after staging succeeds. Pass the `batch_ref`, staging relation, and Delta version. |
 | Schema and quality | `validate_schema`, `record_schema_result`, `evaluate_quality`, `record_quality_result`, `prepare_publication` | Read the fixed staging version. Stop on blocking checks. Pass the publication counts and the relation/version of the approved frame. Stage a new frame if quality changes it. |
 | Publish | `publish_bronze`, `record_bronze_manifest_result` | Append to Bronze and save the manifest under the same `batch_ref`. |
 | Reconcile | `reconcile`, `record_reconciliation_result` | Load the saved manifest. Persist the outcome against the same batch and block commit if it fails. |
 | Commit and finalize | `commit_checkpoint` when required, `record_bronze_run_result`, `record_execution_group_result` | Use the original run and batch identity to commit progress. Record terminal table results on success or failure. Finalize the group after table outcomes are collected. |
 
-Each item carries `pipeline_run_id` and `source_to_bronze_config_id`. An activity can receive a
-bounded serialized `PreparedBronzeExecution`, or the deployment adapter can reconstruct it from
-the saved `execution_spec_json` and those two keys. Each task that needs Spark binds its local
-reader and Spark components from that frozen spec and its deployment connections. Use a durable staging
-relation and its version to hand off Spark data across sessions. The example optionally stages the input
-in one session. The deployment adapter supplies evidence lookups, any additional output staging, failure routing,
+Each item carries `pipeline_run_id` and `source_to_bronze_config_id`. The activity can call
+[load_prepared_execution](SOURCE_TO_BRONZE_CONTROL_PLANE.md#restore-a-prepared-table-execution)
+with those keys or receive a bounded serialized `PreparedBronzeExecution`.
+After the parent preflights the whole group, each child task builds a reader resolver with its
+own Spark session and deployment connections. Keep the bound components local to that task.
+
+```python
+from enterprise_fabric_framework.orchestration.bronze import bind_bronze_table, run_bronze_table
+from enterprise_fabric_framework.producer.writers import SparkDeltaCommitEvidenceResolver
+
+execution = manager.load_prepared_execution(pipeline_run_id, source_to_bronze_config_id)
+components = bind_bronze_table(
+    execution, resolve_reader=resolver.resolve,
+    commit_evidence_resolver=SparkDeltaCommitEvidenceResolver(),
+)
+result = run_bronze_table(manager, execution, components)
+manager.record_bronze_run_result(result)
+```
+
+`bind_bronze_table` runs the same component checks as group preflight. It resolves the reader,
+writer and enabled checks without starting the table or reading source data. If local binding
+fails, it raises `ProducerRuntimeError` at `VALIDATE_CAPABILITIES`. Route the failure before
+starting the table. A successful local binding cannot establish whether peers passed preflight.
+The parent must dispatch tasks only after the group passes.
+
+Use a durable staging relation and its version to hand off Spark data across sessions.
+The example optionally stages the input in one session. The deployment adapter supplies evidence lookups, any additional output staging, failure routing,
 and platform task definitions for a split workflow.
+
+After the loop, the final task needs only the control manager and the original Run ID.
+
+```python
+from enterprise_fabric_framework.orchestration.bronze import finalize_bronze_group
+
+outcome = finalize_bronze_group(manager, pipeline_run_id)
+```
+
+This task [checks the persisted table results](SOURCE_TO_BRONZE_CONTROL_PLANE.md#group-finalization)
+and records the group outcome. If a child was cancelled or left a table unfinished, inspect
+the reported execution key and resolve the missing evidence before retrying finalization.
+The finalizer performs no source reads, Spark actions or Bronze appends.
+
+### Independent PostgreSQL activities
+
+The [split template](../../examples/source_to_bronze/postgresql_multi_activity/README.md)
+runs the table stages in separate processes. Its prepare step requires a shared staging root
+before allocation. It returns a run ID, status and `execution_keys` containing the two IDs
+and routing flags `schema_enabled`, `data_quality` and `reconciliation`. Failed preflight
+persists all table and group results and returns no work items.
+
+| Activity | Input and execution boundary |
+|---|---|
+| A Prepare | Select the configurations, freeze the switches, check the whole group and return the routing keys. |
+| B1 Read | Pass both IDs. Pin and capture together, register staging and return the batch reference. |
+| B2 Schema | Pass both IDs and the batch reference to B2–B6. Check the registered version if enabled. |
+| B3 Quality | Require any enabled schema check to have passed. Save the result before blocking. |
+| B4 Publish | Require every enabled check. Reopen the initial staged version. Reuse a complete manifest on replay. |
+| B5 Reconcile | When enabled, compare counts from the stored manifest without Spark. |
+| B6 Finalize table | Restore SQL evidence, record disabled reconciliation as skipped, commit eligible incremental progress and record the terminal result. |
+| C Finalize group | Pass only the run ID. Collect all expected outcomes, including failures. |
+
+The frozen SQL configuration controls execution even if the deployment environment changes.
+Only the supported report and fail rules can reuse the captured data. Publication rejects
+filtered output. A future filtering rule would require its own approved Delta reference.
+Route ordinary stage failures to B6 with a bounded `BronzeRunError`. A failure before
+capture has no batch reference. Interrupted children without an outcome leave a missing
+terminal result for C to report. Keep publication serialized for each execution. A manifest
+check cannot exclude two concurrent appends or prove that an interrupted append never ran.
 
 ### Fabric
 
@@ -285,8 +445,23 @@ wanted key. The token and version examples require deployment-supplied callbacks
 
 ### Reader interface
 
-`validate_config(config, schema_policy=...)` validates the reader's mode and settings without
-source I/O. It returns whether the mode requires a checkpoint. A registered reader implements
+Each table binding projects the frozen spec into one independent `SourceReadConfig`.
+The reader receives that same object for validation, planning and capture. Treat its
+`reader_options` as read-only, including nested values. The runners check for changes after
+validation, planning and capture, before persisting the plan or captured batch.
+The execution spec enforces the 512-character limit for both `source_ref` and `bronze_target`
+before allocation. The frozen version 1 JSON keeps `source_ref`, `read_mode` and `reader_options`
+at the top level of the execution spec.
+
+`validate_config(config, schema_policy=...) -> bool` validates the mode and settings without
+source I/O. Return `False` for a valid `FULL` read and `True` for a valid `INCREMENTAL` read.
+Raise an exception for unsupported or invalid settings. Preflight rejects non-boolean values
+and any flag that disagrees with the frozen mode before the group starts.
+
+When upgrading a custom reader, remove the `ReadCapabilities` import and return the checkpoint
+flag directly. Callers use `requires_checkpoint = reader.validate_config(config, schema_policy=policy)`.
+
+A registered reader implements
 `plan_read(config, position=..., started_at=...)` and `read_batch(config, plan=...)`.
 The deployment binds the configured name to the reader through the group runner's
 `resolve_reader` argument.
@@ -339,10 +514,18 @@ IDs must be signed integral values up to 64 bits. Composite keys require a Spark
 and a UTC Spark session. Optional `batch_size` pins the upper key among the first N eligible
 rows. Spark compares the complete key, so equal timestamps can span batches.
 
-JDBC planning and reading issue separate queries. Pinning an upper key does not freeze rows.
-Use a stable source view that retains the selected range through materialization. A deleted
-upper row or a late commit behind that key can otherwise be missed. A mutable source without
-these guarantees needs a source-specific snapshot or change feed.
+JDBC planning and capture issue separate queries. The pinned upper key limits the read.
+The reader materializes the selected range with Spark `localCheckpoint(eager=True)` before
+returning the batch. Spark computes the row count and greatest key from that same frame.
+If the upper row disappears before capture, the candidate follows the greatest remaining
+key. An empty range retains its lower bound. Subsequent validation, optional Delta staging
+and publication use the captured rows even if the JDBC source changes again.
+
+Allow executor storage for the local checkpoint. It lasts within the Spark application and
+can be lost with an executor. Use verified Delta staging for cross-session recovery.
+The local checkpoint cannot preserve rows deleted before capture or recover late commits
+behind an advanced key. Use a stable source view through capture, or a source-specific
+snapshot or change feed when these changes must be retained.
 
 ### Binding feed adapters
 

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 
-from .reader import CapturedBatch, DataFrame, ReadCapabilities, SourceReader, SourceReaderError
+from .reader import CapturedBatch, DataFrame, SourceReader, SourceReaderError
 
 SQL_SERVER_CDC_CURSOR_REF = "cursor.sql_server_cdc@1"
 UNINITIALIZED_LSN = "0x00000000000000000000"
@@ -52,11 +52,11 @@ class SqlServerCdcReader(SourceReader):
 
     def validate_config(
         self, config: SourceReadConfig, *, schema_policy: FrozenSchemaPolicy | None,
-    ) -> ReadCapabilities:
+    ) -> bool:
         _capture_instance(config.source_ref)
         if config.read_mode != "INCREMENTAL" or config.reader_options != {"cursor_policy": "LSN"}:
             raise ValueError("SQL Server CDC requires INCREMENTAL with cursor_policy=LSN")
-        return ReadCapabilities(requires_checkpoint=True)
+        return True
 
     def plan_read(
         self, config: SourceReadConfig, *, position: CursorPosition | None, started_at: datetime,

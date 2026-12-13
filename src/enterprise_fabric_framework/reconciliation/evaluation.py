@@ -5,8 +5,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from pydantic import NonNegativeInt, validate_call
+
 from enterprise_fabric_framework.reconciliation.evidence import (
-    ReconciliationEvidence,
     ReconciliationResult,
     ReconciliationRuleResult,
     ReconciliationStatus,
@@ -57,7 +58,10 @@ class ReconciliationRule(ABC):
         return self._severity
 
     @abstractmethod
-    def evaluate(self, evidence: ReconciliationEvidence) -> ReconciliationRuleResult:
+    def evaluate(
+        self, *, input_rows: NonNegativeInt | None, output_rows: NonNegativeInt | None,
+        rejected_rows: NonNegativeInt | None = 0,
+    ) -> ReconciliationRuleResult:
         """Evaluate one bounded-evidence rule without reading business rows to Python."""
 
         raise NotImplementedError
@@ -74,9 +78,11 @@ class ReconciliationEvaluator(ABC):
     @abstractmethod
     def evaluate(
         self,
-        evidence: ReconciliationEvidence,
         *,
         run_id: str,
+        input_rows: NonNegativeInt | None,
+        output_rows: NonNegativeInt | None,
+        rejected_rows: NonNegativeInt | None = 0,
     ) -> ReconciliationResult:
         """Evaluate one delivery and return bounded reconciliation evidence."""
 
@@ -92,15 +98,21 @@ class CompositeReconciliationEvaluator(ReconciliationEvaluator):
         if len(set(rule_ids)) != len(rule_ids):
             raise ValueError("reconciliation rule IDs must be unique")
 
+    @validate_call
     def evaluate(
         self,
-        evidence: ReconciliationEvidence,
         *,
         run_id: str,
+        input_rows: NonNegativeInt | None,
+        output_rows: NonNegativeInt | None,
+        rejected_rows: NonNegativeInt | None = 0,
     ) -> ReconciliationResult:
         """Evaluate every rule so audit evidence is complete even when one rule fails."""
 
-        rule_results = tuple(rule.evaluate(evidence) for rule in self._rules)
+        rule_results = tuple(
+            rule.evaluate(input_rows=input_rows, output_rows=output_rows, rejected_rows=rejected_rows)
+            for rule in self._rules
+        )
         critical_failure = any(
             not result.passed and rule.failure_action is ReconciliationFailureAction.FAIL
             for rule, result in zip(self._rules, rule_results, strict=True)
@@ -108,7 +120,6 @@ class CompositeReconciliationEvaluator(ReconciliationEvaluator):
         non_blocking_failure = any(not result.passed for result in rule_results) and not critical_failure
         return ReconciliationResult(
             pipeline_run_id=run_id,
-            passed=not critical_failure,
             rule_results=rule_results,
             status=(
                 ReconciliationStatus.FAILED
@@ -123,25 +134,29 @@ class CompositeReconciliationEvaluator(ReconciliationEvaluator):
 class RowCountReconciliationRule(ReconciliationRule):
     """Verify the accounting invariant ``input = output + rejected`` for one delivery."""
 
-    def evaluate(self, evidence: ReconciliationEvidence) -> ReconciliationRuleResult:
+    @validate_call
+    def evaluate(
+        self, *, input_rows: NonNegativeInt | None, output_rows: NonNegativeInt | None,
+        rejected_rows: NonNegativeInt | None = 0,
+    ) -> ReconciliationRuleResult:
         """Evaluate row-count evidence without reading business data into Python."""
 
-        if evidence.input_rows is None or evidence.output_rows is None:
+        if input_rows is None or output_rows is None:
             return ReconciliationRuleResult(
                 rule_id=self._rule_id,
                 passed=False,
-                expected_rows=evidence.input_rows,
+                expected_rows=input_rows,
                 actual_rows=None,
                 detail="input_rows and output_rows are required for row-count reconciliation",
                 severity=self._severity,
             )
-        actual_rows = evidence.output_rows + (evidence.rejected_rows or 0)
+        actual_rows = output_rows + (rejected_rows or 0)
         return ReconciliationRuleResult(
             rule_id=self._rule_id,
-            passed=evidence.input_rows == actual_rows,
-            expected_rows=evidence.input_rows,
+            passed=input_rows == actual_rows,
+            expected_rows=input_rows,
             actual_rows=actual_rows,
-            detail=None if evidence.input_rows == actual_rows else "row-count balance mismatch",
+            detail=None if input_rows == actual_rows else "row-count balance mismatch",
             severity=self._severity,
         )
 
@@ -149,7 +164,6 @@ class RowCountReconciliationRule(ReconciliationRule):
 __all__ = [
     "CompositeReconciliationEvaluator",
     "ReconciliationEvaluator",
-    "ReconciliationEvidence",
     "ReconciliationFailureAction",
     "ReconciliationResult",
     "ReconciliationRule",

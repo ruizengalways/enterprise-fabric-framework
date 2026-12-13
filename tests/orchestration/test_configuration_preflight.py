@@ -175,7 +175,9 @@ def test_preparation_keeps_loaded_selection_and_parameters(configuration_row, li
     if expected[0]:
         with pytest.raises(ValueError, match="conflicting"):
             PreparedExecutionGroup.from_json(json.dumps(saved | {"fabric_pipeline_run_id": "different"}))
-    assert payload["executions"] == [item.model_dump(mode="json") for item in prepared.executions]
+    assert saved["schema_version"] == 1
+    assert all(item["schema_version"] == 1 for item in saved["executions"])
+    assert tuple(PreparedBronzeExecution.model_validate(row) for row in payload["executions"]) == prepared.executions
     assert {
         item.source_to_bronze_config_id: item.execution_spec.bronze_target
         for item in prepared.executions

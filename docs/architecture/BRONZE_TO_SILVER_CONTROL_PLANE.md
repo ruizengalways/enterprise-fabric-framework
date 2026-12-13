@@ -23,6 +23,10 @@ ID and records one `READY` or `SKIPPED` decision per selected consumer. Explicit
 are checked against the supplied completed Bronze run. The prototype also records an explicit
 `ignore_dependencies` override for development. The decisions describe preparation only.
 
+The SQL allocation request omits `schema_version` on the group and execution wrappers.
+Each stored `config` keeps its version. The full preparation output retains version 1 on
+both wrappers for the parent pipeline.
+
 The PostgreSQL example's `all` mode invokes this prototype after Bronze. Its `silver_only` mode
 invokes the prototype directly. Both are development paths.
 

@@ -35,6 +35,7 @@ class BronzeToSilverConfig(JsonContract):
 class PreparedSilverExecution(JsonContract):
     """One consumer selected for execution, or blocked by explicit upstream dependencies."""
 
+    schema_version: Literal[1] = 1
     config: BronzeToSilverConfig
     status: Literal["READY", "SKIPPED"]
     blocked_dependency_ids: tuple[str, ...] = ()
@@ -43,6 +44,7 @@ class PreparedSilverExecution(JsonContract):
 class PreparedSilverExecutionGroup(JsonContract):
     """Fresh Silver preparation; readiness does not imply data has been processed."""
 
+    schema_version: Literal[1] = 1
     pipeline_run_id: str = Field(min_length=1)
     execution_group_id: str | None = Field(default=None, min_length=1)
     upstream_bronze_run_id: str | None = Field(default=None, min_length=1)

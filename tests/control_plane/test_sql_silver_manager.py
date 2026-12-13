@@ -91,6 +91,13 @@ def test_partial_failure_blocks_all_required_inputs_and_missing_table():
     payload = json.loads(executor.writes[0]["payload_json"])
     assert payload["upstream_bronze_run_id"] == "bronze-42"
     assert len(payload["executions"]) == 4
+    assert "schema_version" not in payload
+    for row in payload["executions"]:
+        assert "schema_version" not in row
+        assert row["config"]["schema_version"] == 1
+    result = json.loads(prepared.to_json())
+    assert result["schema_version"] == 1
+    assert all(item["schema_version"] == 1 for item in result["executions"])
 
 
 def test_missing_upstream_id_rejected_before_allocation():

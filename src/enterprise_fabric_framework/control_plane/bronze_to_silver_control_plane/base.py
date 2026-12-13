@@ -224,7 +224,10 @@ class SilverControlPlaneManager:
             executions=tuple(executions),
         )
         # Both inserts commit together through SqlExecutor; no preparation is published on failure.
-        payload = prepared.model_dump(mode="json")
+        # SQL persists each nested config, not the group or execution wrappers.
+        payload = prepared.model_dump(
+            mode="json", exclude={"schema_version": True, "executions": {"__all__": {"schema_version"}}},
+        )
         # SQL CONVERT(bit, ...) expects 0/1 rather than JSON boolean text.
         payload["ignore_dependencies"] = int(ignore_dependencies)
         self._sql.execute(

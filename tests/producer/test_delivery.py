@@ -16,12 +16,38 @@ from enterprise_fabric_framework.schema import FrozenSchemaPolicy
 from enterprise_fabric_framework.producer.contracts import (
     BronzeRunError,
     BronzeRunStatus,
+    Checkpoint,
+    CursorPosition,
     PreparedBronzeExecution,
     PreparedExecutionGroup,
     ProducerExecutionSpec,
     ProducerRunResult,
+    ReadPlan,
 )
 from tests.helpers import execution as prepared_execution
+
+
+def test_reader_settings_and_checkpoint_only_version_the_persisted_position():
+    spec = prepared_execution(incremental=True).execution_spec
+    assert "schema_version" not in spec.source_config.model_dump()
+    assert spec.source_config.matches(spec)
+    checkpoint = Checkpoint(
+        position=CursorPosition(schema_ref="orders@1", payload={"id": 8}), row_version=7,
+    )
+    assert set(checkpoint.model_dump()) == {"position", "row_version"}
+    assert checkpoint.row_version == 7 and checkpoint.position.schema_version == 1
+
+
+@pytest.mark.parametrize("contract, fields", [
+    (ReadPlan, {"payload": {}}),
+    (CursorPosition, {"schema_ref": "orders@1", "payload": {}}),
+    (ProducerExecutionSpec, prepared_execution().execution_spec.model_dump(mode="json")),
+])
+def test_replay_contracts_default_to_v1_and_reject_unknown_versions(contract, fields):
+    data = {key: value for key, value in fields.items() if key != "schema_version"}
+    assert contract.model_validate(data).schema_version == 1
+    with pytest.raises(ValidationError, match="schema_version"):
+        contract.model_validate(data | {"schema_version": 2})
 
 
 def test_table_execution_key_lives_on_prepared_context() -> None:

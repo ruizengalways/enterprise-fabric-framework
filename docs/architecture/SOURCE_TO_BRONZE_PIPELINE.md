@@ -64,7 +64,8 @@ success or failure. The optional CLI switches `--no-schema`, `--no-data-quality`
 Use `--summary` on the parent CLI or `result.summary_json()` in a notebook when the next
 activity only needs routing information. The default CLI output and `result.to_json()`
 retain the full version 1 result. Both modes use the same exit codes and leave any Silver
-preparation unchanged.
+preparation unchanged. The CLI and notebook input model `PipelineRequest` and the summary
+omit the top-level `schema_version`. Only the full output supports `PipelineResult.from_json()`.
 
 The summary contains `bronze.pipeline_run_id`, the group status and `bronze.tables` in
 execution order. Each entry includes the configuration ID, status and, on error, the stage,
@@ -213,7 +214,8 @@ the direct call above. Both names have been removed from the package.
 ### Bronze commit evidence
 
 After the append, `SparkDeltaCommitEvidenceResolver` matches the writer's `userMetadata`
-against exactly one Delta history entry. Custom implementations of
+against exactly one Delta history entry. Use the original marker string for the lookup.
+New markers omit `schema_version`. Older markers remain valid as written. Custom implementations of
 `DeltaCommitEvidenceResolver.resolve(dataframe, target_table, user_metadata)` now return the
 version directly as a Python `int`. Remove imports of `DeltaCommitEvidence` and raise an
 exception if the commit cannot be identified.

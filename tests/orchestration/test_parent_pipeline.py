@@ -33,6 +33,9 @@ def test_parent_routes_only_selected_children_and_uses_exact_upstream(monkeypatc
     )
     outcome = entry.run_pipeline(request)
     summary = json.loads(outcome.summary_json())
+    assert "schema_version" not in request.model_dump()
+    assert "schema_version" not in summary
+    assert json.loads(outcome.to_json())["schema_version"] == 1
     assert summary["silver_preparation"] == outcome.model_dump(mode="json")["silver_preparation"]
     assert (summary["bronze"] is None) == (mode == "silver_only")
     if mode != "silver_only":
@@ -49,6 +52,11 @@ def test_parent_routes_only_selected_children_and_uses_exact_upstream(monkeypatc
         assert outcome.silver_preparation == silver.prepare_execution.return_value
     else:
         silver.prepare_execution.assert_not_called()
+
+
+def test_full_parent_result_rejects_unknown_versions():
+    with pytest.raises(ValueError, match="schema_version"):
+        entry.PipelineResult.from_json('{"schema_version":2}')
 
 
 @pytest.mark.parametrize("params", [

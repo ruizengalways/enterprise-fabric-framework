@@ -39,12 +39,13 @@ class PipelineRequest(JsonContract):
 
 
 class PipelineResult(JsonContract):
+    schema_version: Literal[1] = 1
     bronze: ExecutionGroupResult | None = None
     silver_preparation: PreparedSilverExecutionGroup | None = None
 
     def summary_json(self) -> str:
         """Project Bronze routing keys and outcomes for operators, keeping Silver preparation intact."""
-        document = self.model_dump(mode="json", exclude={"bronze"})
+        document = self.model_dump(mode="json", include={"silver_preparation"})
         group = self.bronze
         document["bronze"] = None
         if group is not None:

@@ -98,6 +98,10 @@ The version 1 reader accepts older groups with top-level Fabric IDs and rejects 
 copies. Custom allocation SQL can still read the two legacy keys from the allocation payload.
 The manager derives them from the Fabric context and sends nulls for other orchestrators.
 
+The SQL allocation request is a projection of the prepared group. Custom SQL profiles must
+allow the group and each execution in this request to omit `schema_version`. The nested
+`execution_spec` still carries its version and SQL stores the complete object.
+
 `load_configurations()` determines selection eligibility and reads the parameters for the Run.
 Changes to enabled flags, group membership, or configured parameters after that load take effect
 on subsequent loads. The current Run uses its loaded selection and the specs supplied to
@@ -287,6 +291,24 @@ raises a conflict, including payloads that differ only in a previous field name.
 The change leaves historical rows untouched. Finish any pending evidence replay with its
 original profile before switching. Verify the existing SQL and Delta evidence before any
 new physical append. The Silver prototype has its own field names.
+
+## JSON contract versions
+
+`JsonContract` provides deterministic serialization. Custom subclasses that require a
+version must declare the field explicitly.
+
+The Python models for prepared executions, frozen configuration, reader plans, cursor
+positions and results accept version 1 and default a missing `schema_version` to 1.
+Validation also applies to nested objects such as schema columns and rule results.
+An unsupported version fails when the model reads the document. This check is independent
+of Spark validation of the source columns and the SQL checkpoint `row_version` comparison.
+
+Preserve version fields when replaying saved JSON. The plan contributes to `batch_ref`,
+the candidate position contributes to the captured batch hash, and SQL compares canonical
+evidence on replay. Changing only a nested version field can change those values.
+The in-process `SourceReadConfig`, `Checkpoint` and `PinnedReadPlan` wrappers omit their
+own version. Callers that serialized these wrappers should remove the old top-level
+`schema_version` before validation and leave the nested position or plan intact.
 
 ## Cursor and delivery invariants
 

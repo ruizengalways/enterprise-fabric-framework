@@ -138,7 +138,6 @@ def allocation_document(group: PreparedExecutionGroup) -> dict[str, object]:
     context = group.orchestration_context
     fabric = context if context and context.orchestrator == "fabric" else None
     return {
-        "schema_version": group.schema_version,
         "pipeline_run_id": group.pipeline_run_id,
         "execution_group_id": group.execution_group_id,
         "orchestrator": context.orchestrator if context else None,
@@ -147,7 +146,9 @@ def allocation_document(group: PreparedExecutionGroup) -> dict[str, object]:
         # Retain legacy payload keys for existing company SQL profiles.
         "fabric_pipeline_run_id": fabric.run_id if fabric else None,
         "fabric_operation_id": fabric.step_run_id if fabric else None,
-        "executions": [item.model_dump(mode="json") for item in group.executions],
+        "executions": [
+            item.model_dump(mode="json", exclude={"schema_version"}) for item in group.executions
+        ],
     }
 
 

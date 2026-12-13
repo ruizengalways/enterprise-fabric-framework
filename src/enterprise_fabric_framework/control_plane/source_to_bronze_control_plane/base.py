@@ -287,7 +287,6 @@ class BronzeControlPlaneManager(ABC):
         """Generate opaque metadata for one physical append invocation."""
         return canonical_json(
             {
-                "schema_version": 1,
                 "operation_marker": f"append-{uuid4().hex}",
                 "batch_ref": batch_ref,
                 "pipeline_run_id": execution.pipeline_run_id,

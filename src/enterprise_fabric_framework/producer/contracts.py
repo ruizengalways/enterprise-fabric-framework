@@ -83,6 +83,7 @@ class SourceReadConfig(_SourceFields):
 
 
 class CursorPosition(JsonContract):
+    schema_version: Literal[1] = 1
     schema_ref: CapabilityRef
     payload: SourceOptions
 
@@ -93,6 +94,7 @@ class Checkpoint(JsonContract):
 
 
 class ReadPlan(JsonContract):
+    schema_version: Literal[1] = 1
     payload: SourceOptions
 
 

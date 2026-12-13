@@ -11,7 +11,9 @@ from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.sq
     COMMON_SQL_STATEMENTS_DIRECTORY,
 )
 from enterprise_fabric_framework.orchestration.bronze import finalize_bronze_group, run_bronze_group
-from enterprise_fabric_framework.producer.contracts import BronzeManifestResult, ProducerRunResult
+from enterprise_fabric_framework.producer.contracts import (
+    BronzeManifestResult, CursorPosition, ProducerRunResult, ReadPlan,
+)
 from enterprise_fabric_framework.producer.readers import JdbcReader
 from enterprise_fabric_framework.producer.writers import DefaultBronzeWriterResolver
 from tests.helpers import execution, group, spark_frame, sql_manager
@@ -55,7 +57,11 @@ def test_preparation_allocates_one_fresh_run_per_call_and_logs_only_summary(db, 
         assert "INSERT control.pipeline_run" in sql and "NEXT VALUE" not in sql
         document = json.loads(payload)
         assert document["pipeline_run_id"] == run.pipeline_run_id
-        assert document["executions"] == [item.model_dump(mode="json") for item in run.executions]
+        assert "schema_version" not in document
+        for row, item in zip(document["executions"], run.executions, strict=True):
+            assert "schema_version" not in row
+            assert row["execution_spec"]["schema_version"] == 1
+            assert row["execution_spec"] == json.loads(item.execution_spec.to_json())
         assert run.pipeline_run_id in caplog.text
     assert "private_source" not in caplog.text
 
@@ -82,8 +88,27 @@ def test_physical_append_metadata_is_unique_for_same_batch():
     ref = "batch://" + "a"*64
     first, second = [json.loads(manager.build_commit_metadata(table, batch_ref=ref)) for _ in range(2)]
     assert first.pop("operation_marker") != second.pop("operation_marker")
-    assert first == second == dict(schema_version=1, batch_ref=ref, pipeline_run_id=table.pipeline_run_id,
-                                   source_to_bronze_config_id="orders")
+    assert first == second == dict(batch_ref=ref, pipeline_run_id=table.pipeline_run_id,
+                                  source_to_bronze_config_id="orders")
+
+
+def test_plan_and_capture_preserve_v1_replay_payloads(db):
+    _, cursor = db
+    manager = sql_manager()
+    key = dict(pipeline_run_id="pipeline-42", source_to_bronze_config_id="orders")
+    pinned = manager.pin_read_plan(**key, plan=ReadPlan(payload={"after": 7}), expected_row_version=3)
+    assert "schema_version" not in pinned.model_dump()
+    assert pinned.batch_ref == "batch://a410739125074f051dba0b45bd533c9763ea5a57785f6d694de8905ce63746f4"
+    plan = json.loads(cursor.execute.call_args.args[1][0])
+    assert plan["plan"] == {"schema_version": 1, "payload": {"after": 7}}
+    manager.record_captured_batch(
+        **key, batch_ref=pinned.batch_ref,
+        next_position=CursorPosition(schema_ref="orders@1", payload={"id": 8}),
+    )
+    capture = json.loads(cursor.execute.call_args.args[1][0])
+    assert capture["next_position"] == {
+        "schema_version": 1, "schema_ref": "orders@1", "payload": {"id": 8},
+    }
 
 
 @pytest.mark.parametrize("field", ["pipeline_run_id", "source_to_bronze_config_id", "bronze_target"])
@@ -220,6 +245,20 @@ def test_load_prepared_execution_rejects_wrong_projection(db, run, config):
     cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",), ("execution_spec_json",))
     cursor.fetchone.side_effect = [(run, config, execution().execution_spec.to_json()), None]
     with pytest.raises(RuntimeError, match="identity mismatch"):
+        sql_manager().load_prepared_execution("pipeline-42", "orders")
+
+
+def test_restore_rejects_an_unsupported_nested_column_version(db):
+    _, cursor = db
+    spec = execution(
+        schema_policy=dict(schema_ref="orders", mode="STRICT", columns=[
+            dict(name="id", data_type="long", nullable=False),
+        ]),
+    ).execution_spec.model_dump(mode="json")
+    spec["schema_policy"]["columns"][0]["schema_version"] = 2
+    cursor.description = (("pipeline_run_id",), ("source_to_bronze_config_id",), ("execution_spec_json",))
+    cursor.fetchone.side_effect = [("pipeline-42", "orders", json.dumps(spec)), None]
+    with pytest.raises(ValueError, match="execution_spec_json for pipeline-42/orders"):
         sql_manager().load_prepared_execution("pipeline-42", "orders")
 
 

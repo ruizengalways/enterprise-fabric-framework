@@ -17,11 +17,9 @@ EvidenceRef = Annotated[str, Field(min_length=1, max_length=1024)]
 
 
 class JsonContract(BaseModel):
-    """Base for bounded contracts that cross a process or persistence boundary."""
+    """Immutable JSON values. Persisted formats declare their own supported version."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-
-    schema_version: int = 1
 
     def to_json(self) -> str:
         """Return deterministic compact JSON suitable for Fabric and SQL payloads."""

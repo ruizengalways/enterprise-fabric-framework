@@ -18,6 +18,24 @@
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
 实现时只更新对应的[规范文档](README.md)，未决契约只记入 [OPEN.md](decisions/OPEN.md)。
 
+## 03 · JSON 版本复审 · 2026-12-14 · 基线 `39215f7`
+
+核对 [JSON 校验与重放](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#json-contract-versions)、
+[父入口摘要](architecture/SOURCE_TO_BRONZE_PIPELINE.md#compact-parent-output)和
+[追加标记](architecture/SOURCE_TO_BRONZE_PIPELINE.md#bronze-commit-evidence)。检查了 33 个公开模型，
+其中 4 个没有独立的版本消费方。检查自定义 SQL 时需留意分配请求外层字段的变化。
+
+**回归验证**　先用公开入口复现多余字段及未拒绝未知版本的问题。基线与修改后各生成 16 份
+模型 JSON 和哈希、2 份计划与捕获 SQL 调用记录，逐字节比较一致。逐个将完整父结果中
+14 个版本字段改为 2，全部被拒绝。[冻结配置回读](../tests/control_plane/test_sql_bronze_manager.py)
+另测嵌套列版本错误。无需改表或重写历史记录。
+
+**本地验证**　隔离 Docker 的 SQL Server、PostgreSQL、Spark/Delta 集成测试 68 项通过。
+从 Delta 日志读到的 9 个追加标记均唯一，且没有版本字段。首轮有 6 项预检测试仍要求
+SQL 分配请求与公开模型逐字段相同。改为验证分配内容能还原原执行后，6 项复测全部通过。
+最终非集成套件 488 项和 4 个子测试通过。Ruff、Git 差异检查、7 个修改模块的 mypy
+和 98 个文件的 mypy（`--ignore-missing-imports`）通过。下一步仍为 06.1，06.1–06.4 待平台验收。
+
 ## 双模板故障复审 · 2026-12-13 · 基线 `1106315`
 
 首次运行 19 个回归用例，18 个复现异常。进程内模式原本就拒绝空列表。以下项目对应已完成阶段中发现的缺口。

@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from enterprise_fabric_framework.contracts import EvidenceRef, JsonContract
 
-from .rules import DataQualitySeverity
+from .rules import DataQualitySeverity, FrozenQualityRule, QualityFailureAction
 
 
 class DataQualityStatus(StrEnum):
@@ -63,6 +63,28 @@ class QualityRunResult(JsonContract):
             ):
                 raise ValueError("accepted_rows plus quarantined_rows cannot exceed evaluated_rows")
         return self
+
+    def validate_rules(self, rules: tuple[FrozenQualityRule, ...]) -> None:
+        """Check the evaluator or restored evidence against this execution's frozen policy."""
+        details = {item.rule_id: item for item in self.rule_results}
+        if len(details) != len(self.rule_results) or details.keys() != {rule.rule_id for rule in rules}:
+            raise ValueError("Quality evidence must cover each frozen rule once")
+        if not rules:
+            return
+        expected = DataQualityStatus.PASSED
+        for rule in rules:
+            item = details[rule.rule_id]
+            if item.severity != rule.severity or (item.status == DataQualityStatus.PASSED) != (item.failed_rows == 0):
+                raise ValueError("Inconsistent quality rule evidence")
+            if self.evaluated_rows is not None and item.passed_rows + item.failed_rows != self.evaluated_rows:
+                raise ValueError("Quality rule counts disagree with evaluated rows")
+            if item.failed_rows:
+                if rule.failure_action == QualityFailureAction.FAIL:
+                    expected = DataQualityStatus.FAILED
+                elif expected == DataQualityStatus.PASSED:
+                    expected = DataQualityStatus.WARNING
+        if self.overall_status != expected:
+            raise ValueError("Quality outcome disagrees with frozen rules")
 
     @property
     def has_critical_failure(self) -> bool:

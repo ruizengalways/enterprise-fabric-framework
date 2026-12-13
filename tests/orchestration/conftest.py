@@ -28,6 +28,7 @@ def postgres_launcher(monkeypatch):
     manager = Mock(spec=BronzeControlPlaneManager)
     manager.health_check.return_value = True
     manager.fetch_source_checkpoint.return_value = None
+    manager.checkpoint_committed.return_value = False
     manager.build_commit_metadata.return_value = "{}"
     manager.pin_read_plan.side_effect = lambda *, plan, **_: PinnedReadPlan(
         batch_ref="batch://" + "a" * 64, plan=plan,

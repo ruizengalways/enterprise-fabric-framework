@@ -83,10 +83,12 @@ def evaluate_quality(
     evaluated_rows = result.evaluated_rows
     if evaluated_rows is None:
         evaluated_rows = _count_rows(dataframe)
-    return replace(evaluation, result=result.model_copy(update={
+    result = result.model_copy(update={
         "source_to_bronze_config_id": execution.source_to_bronze_config_id,
         "evaluated_rows": evaluated_rows,
-    }))
+    })
+    result.validate_rules(execution.execution_spec.quality_rules)
+    return replace(evaluation, result=result)
 
 
 def prepare_publication(
@@ -193,6 +195,7 @@ def reconcile(
         raise ProducerRuntimeError("UNEXPECTED_RECONCILIATION_SKIP", "RECONCILE", retryable=False)
     if result.pipeline_run_id != run_id or result.source_to_bronze_config_id not in (None, config_id):
         raise ProducerRuntimeError("RECONCILIATION_EVIDENCE_IDENTITY_MISMATCH", "RECONCILE", retryable=False)
+    result.validate_rules(execution.execution_spec.reconciliation_rules)
     return result.model_copy(update={"source_to_bronze_config_id": config_id})
 
 

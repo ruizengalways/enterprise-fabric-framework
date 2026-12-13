@@ -217,6 +217,33 @@ def finalize_bronze_group(
     return outcome
 
 
+class CheckpointOutcomeUnknownError(RuntimeError):
+    """Leave the execution open until SQL can confirm the original commit."""
+
+
+def commit_bronze_checkpoint(
+    manager: BronzeControlPlaneManager, *, pipeline_run_id: str, source_to_bronze_config_id: str, batch_ref: str,
+) -> None:
+    """On a lost response, confirm the exact batch on a fresh connection without repeating the write."""
+    key = dict(pipeline_run_id=pipeline_run_id, source_to_bronze_config_id=source_to_bronze_config_id,
+               batch_ref=batch_ref)
+    try:
+        manager.commit_checkpoint(**key)
+    except CheckpointVersionConflictError:
+        raise
+    except Exception:
+        try:
+            committed = manager.checkpoint_committed(**key)
+        except Exception as error:
+            raise CheckpointOutcomeUnknownError(
+                f"Cannot confirm checkpoint for {pipeline_run_id}/{source_to_bronze_config_id}/{batch_ref}"
+            ) from error
+        if not committed:
+            raise
+        LOGGER.warning("Confirmed checkpoint after commit error run=%s config=%s batch=%s",
+                       pipeline_run_id, source_to_bronze_config_id, batch_ref)
+
+
 def run_bronze_table(
     manager: BronzeControlPlaneManager,
     execution: PreparedBronzeExecution,
@@ -357,10 +384,13 @@ def run_bronze_table(
 
         if requires_checkpoint:
             log.start("COMMIT_CHECKPOINT")
-            manager.commit_checkpoint(**identity, batch_ref=batch_ref)
+            commit_bronze_checkpoint(manager, **identity, batch_ref=batch_ref)
             log.done(checkpoint_committed="true")
         else:
             log.skip("COMMIT_CHECKPOINT", "full_snapshot")
+    except CheckpointOutcomeUnknownError as error:
+        log.fail(error, "CHECKPOINT_OUTCOME_UNKNOWN")
+        raise
     except BronzeTableAlreadyStartedError as error:
         log.fail(error, "ALREADY_STARTED")
         raise

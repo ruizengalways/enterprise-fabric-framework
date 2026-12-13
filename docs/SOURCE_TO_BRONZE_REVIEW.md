@@ -18,6 +18,29 @@
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
 实现时只更新对应的[规范文档](README.md)，未决契约只记入 [OPEN.md](decisions/OPEN.md)。
 
+## 双模板故障复审 · 2026-12-13 · 基线 `1106315`
+
+首次运行 19 个回归用例，18 个复现异常。进程内模式原本就拒绝空列表。以下项目对应已完成阶段中发现的缺口。
+
+| 阶段 | 回归验证 |
+|---|---|
+| 08.9 选表 | [两种模式](../tests/examples/test_postgresql_activities.py)都在分派前拒绝显式空列表。 |
+| 08.3、08.6 检查证据 | [SQL Server](../tests/control_plane/test_checkpoint_sql_server.py) 拒绝启动前和捕获前的首次写入。[回读](../tests/control_plane/test_sql_bronze_manager.py)拒绝缺失规则、错误严重性和矛盾行数。 |
+| 01.4 对账 | [两条公开入口](../tests/orchestration/test_runtime_builder.py)拒绝漏报、重复、错配和隐瞒阻断失败的明细。SQL Server 另测直接提交矛盾结果。 |
+| 01.4 Schema | 测试仅大小写不同的策略引用，分别验证首次写入和旧证据的提交资格。 |
+| 05.2 提交恢复 | 注入提交后断连、未提交和确认不可用三种情形，验证已提交的表不会被迟到的失败结果覆盖。 |
+| 08.7、08.8 追加后故障 | 在追加后注入 manifest 写入故障，核对实际行数和失败终态保留的完整证据，另测 B6 独立进程参数。 |
+
+**本地验证**　隔离 Docker 使用 PostgreSQL、SQL Server 与 Spark/Delta，全量 541 项和 4 个子测试通过
+（213.19 秒，无跳过）。随后补充的 8 项回读和失败交接测试单独通过。另用自定义 SQL profile 在独立进程
+模式下令 B4 记录失败，B6 保存两行发布证据，C 返回 `PARTIAL_FAILURE`，游标未推进。告警结果和相同
+证据重放均通过。Ruff、Git 差异检查和 98 个文件的 mypy（`--ignore-missing-imports`）通过。
+默认 mypy 仍有下节所列 5 条依赖诊断。本地首次建表的 Delta history 可能缺少 userMetadata，
+此时保留原 manifest 的 `UNAVAILABLE`，恢复时仍需核实物理追加。
+
+升级自定义 SQL profile 见[控制面脚本清单](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#table-completion)。
+下一步仍为 06.1。06.1–06.4 保留待验收，真实平台的调度、SQL 身份和 Delta 历史访问尚未验证。
+
 ## 复审 · 2026-12-13
 
 通过通用入口、PostgreSQL 示例和 SQL Server manager 新增 19 个回归用例，修复前均能复现问题。

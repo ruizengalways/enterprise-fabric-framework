@@ -170,11 +170,13 @@ source reference, read mode and batch reference. The stored complete manifest an
 reconciliation result must agree with the canonical JSON of the submitted
 evidence. The reconciliation storage document carries an additional batch reference, which
 SQL checks separately. Enabled schema and quality checks must also match the saved results.
-A quality or reconciliation warning requires `SUCCEEDED_WITH_WARNINGS`.
+A quality or reconciliation warning requires `SUCCEEDED_WITH_WARNINGS`. Once the table's
+checkpoint has committed, SQL rejects a late `FAILED` or `DEFERRED` result.
 
-Custom SQL profiles must update `start_table.sql`, `record_reconciliation_result.sql`,
-`commit_checkpoint.sql` and `record_bronze_run_result.sql` together to enforce these checks.
-Keep the existing bindings and replay hashes.
+For custom SQL profiles, deploy `record_schema_result.sql`, `record_quality_result.sql`,
+`record_reconciliation_result.sql`, `commit_checkpoint.sql` and `record_bronze_run_result.sql`
+together with the new `load_checkpoint_commit.sql` read. Keep the existing write bindings
+and replay hashes. No DDL change is needed.
 
 ### Group finalization
 
@@ -215,6 +217,20 @@ writes after successful execution and result collection. Ordered commands from
 For a deployment-specific profile, start from the [packaged SQL files](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common).
 Keep each operation name, bound parameter and returned field expected by the manager. Map your
 physical table names to those projections and preserve the state and transaction rules below.
+
+### Recording and restoring checks
+
+First writes of schema, quality and reconciliation results require a running table with a
+registered capture. The execution key identifies its only capture. Identical replays remain
+valid after completion. Schema evidence must match the frozen schema reference exactly,
+including case. SQL checks that reference again at checkpoint commit and successful completion.
+
+For each enabled check with frozen rules, each rule ID must occur exactly once, with its
+frozen severity. A failed `FAIL` rule determines a failed outcome. Otherwise a failed
+`REPORT` rule produces a warning. All passing rules require a passing outcome. Quality rule
+counts must account for the evaluated rows. The runtime checks plugin results and restored
+evidence, and the SQL profile validates first writes. Review unfinished executions from
+earlier profiles before resuming them. The upgrade does not rewrite past evidence.
 
 ### Stage result reads
 
@@ -300,6 +316,20 @@ a fresh configuration ID and initialize it explicitly. Never reinterpret an old 
   to the selected reader. Snapshot runs skip checkpoint lookup and commit.
 - After a completed append, later failures preserve known
   publication evidence. A fresh Run or repeated physical append can add duplicate rows.
+
+### Confirming a checkpoint after an interrupted response
+
+The runners use `commit_bronze_checkpoint`. A version conflict stops the commit. On another
+commit exception, the runner calls `manager.checkpoint_committed` on a separate connection.
+The [confirmation query](../../src/enterprise_fabric_framework/control_plane/source_to_bronze_control_plane/sql_statements/common/load_checkpoint_commit.sql)
+binds and returns `pipeline_run_id`, `source_to_bronze_config_id` and `batch_ref`, plus the
+execution's integer `checkpoint_committed` flag. It waits for any in-flight write to that
+execution. A later owner of the current checkpoint does not change this answer.
+
+A confirmed commit continues to successful completion. A confirmed zero propagates the
+original commit error. If the read fails or returns an invalid record,
+`CheckpointOutcomeUnknownError` leaves the table unfinished. Inspect the original execution
+and confirm or replay that exact commit before finalization. Do not append again.
 
 ## Table catalog
 

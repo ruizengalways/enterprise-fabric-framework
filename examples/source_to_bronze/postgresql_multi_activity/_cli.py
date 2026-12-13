@@ -8,9 +8,18 @@ from pathlib import Path
 from enterprise_fabric_framework.control_plane import BronzeTableAlreadyStartedError
 from enterprise_fabric_framework.orchestration.bronze import describe_bronze_failure
 from enterprise_fabric_framework.orchestration.postgresql import bronze_features
-from enterprise_fabric_framework.producer.contracts import BronzeRunError
+from enterprise_fabric_framework.producer.contracts import BronzeManifestResult, BronzeRunError
+from enterprise_fabric_framework.producer.runtime import ProducerRuntimeError
 from enterprise_fabric_framework.producer.stage_log import StageLog
 from enterprise_fabric_framework.utils.environment import load_environment, read_env_bool, read_env_json_array
+
+
+class ManifestRecordError(ProducerRuntimeError):
+    """The append completed. Carry its bounded evidence across the failure route."""
+
+    def __init__(self, manifest: BronzeManifestResult):
+        super().__init__("RECORD_MANIFEST_FAILED", "RECORD_MANIFEST", retryable=False)
+        self.manifest = manifest
 
 
 def parser_for_task() -> argparse.ArgumentParser:
@@ -42,7 +51,7 @@ def selection_cli(function, *, local: bool = False) -> None:
         parser.add_argument("--mode", choices=("in-process", "subprocess"), default="subprocess")
     args = parser.parse_args()
     group, ids = args.execution_group_id, args.config_id
-    if not group and not ids:
+    if group is None and ids is None:
         group = os.getenv("EXECUTION_GROUP_ID")
         ids = read_env_json_array(os.environ, "SOURCE_TO_BRONZE_CONFIG_IDS")
     staging = True if args.staging_root and args.staging is None else args.staging
@@ -75,7 +84,10 @@ def invoke(function, **kwargs) -> dict:
         log.fail(exc, diagnostic.code, stage=diagnostic.stage)
         if name in ("FINALIZE_TABLE", "FINALIZE_GROUP"):
             raise
-        return {"status": "FAILED", "error": diagnostic.model_dump(mode="json")}
+        failure = {"status": "FAILED", "error": diagnostic.model_dump(mode="json")}
+        if isinstance(exc, ManifestRecordError):
+            failure["unconfirmed_manifest"] = exc.manifest.model_dump(mode="json")
+        return failure
 
 
 def activity_cli(function) -> None:
@@ -87,6 +99,7 @@ def activity_cli(function) -> None:
             parser.add_argument("--batch-ref", required=function.__name__ != "finalize_table")
         if function.__name__ == "finalize_table":
             parser.add_argument("--error", type=BronzeRunError.from_json)
+            parser.add_argument("--unconfirmed-manifest", type=BronzeManifestResult.from_json)
     params = vars(parser.parse_args())
     output = params.pop("output_file")
     emit(invoke(function, **params), output)

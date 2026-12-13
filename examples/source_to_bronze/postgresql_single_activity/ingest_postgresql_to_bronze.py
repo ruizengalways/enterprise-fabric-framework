@@ -25,6 +25,8 @@ from enterprise_fabric_framework.control_plane import (
 from enterprise_fabric_framework.control_plane.source_to_bronze_control_plane.core import validate_selection
 from enterprise_fabric_framework.orchestration.bronze import (
     BronzeTableComponents,
+    CheckpointOutcomeUnknownError,
+    commit_bronze_checkpoint,
     describe_bronze_failure,
     preflight_blocked_result,
     preflight_bronze_group,
@@ -319,7 +321,8 @@ def _ingest_table(
         # Commit incremental progress after the batch has been published and reconciled.
         if requires_checkpoint:
             log.start("COMMIT_CHECKPOINT")
-            manager.commit_checkpoint(
+            commit_bronze_checkpoint(
+                manager,
                 pipeline_run_id=run_id,
                 source_to_bronze_config_id=config_id,
                 batch_ref=batch_ref,
@@ -327,6 +330,9 @@ def _ingest_table(
             log.done(checkpoint_committed="true")
         else:
             log.skip("COMMIT_CHECKPOINT", "full_snapshot")
+    except CheckpointOutcomeUnknownError as error:
+        log.fail(error, "CHECKPOINT_OUTCOME_UNKNOWN")
+        raise
     except BronzeTableAlreadyStartedError as error:
         log.fail(error, "ALREADY_STARTED")
         raise

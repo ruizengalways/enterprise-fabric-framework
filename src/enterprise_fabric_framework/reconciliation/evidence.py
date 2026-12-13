@@ -9,7 +9,7 @@ from pydantic import ConfigDict, Field, model_validator
 
 from enterprise_fabric_framework.contracts import EvidenceRef, JsonContract
 
-from .rules import ReconciliationSeverity
+from .rules import FrozenReconciliationRule, ReconciliationFailureAction, ReconciliationSeverity
 
 
 class ReconciliationStatus(StrEnum):
@@ -47,6 +47,26 @@ class ReconciliationResult(JsonContract):
         if self.status is ReconciliationStatus.SKIPPED and self.rule_results:
             raise ValueError("skipped reconciliation cannot have rule results")
         return self
+
+    def validate_rules(self, rules: tuple[FrozenReconciliationRule, ...]) -> None:
+        """Use frozen actions, never a plugin's interpretation of blocking severity."""
+        details = {item.rule_id: item for item in self.rule_results}
+        if len(details) != len(self.rule_results) or details.keys() != {rule.rule_id for rule in rules}:
+            raise ValueError("Reconciliation evidence must cover each frozen rule once")
+        if not rules:
+            return
+        expected = ReconciliationStatus.PASSED
+        for rule in rules:
+            item = details[rule.rule_id]
+            if item.severity != rule.severity:
+                raise ValueError("Reconciliation severity differs from the frozen rule")
+            if not item.passed:
+                if rule.failure_action == ReconciliationFailureAction.FAIL:
+                    expected = ReconciliationStatus.FAILED
+                elif expected == ReconciliationStatus.PASSED:
+                    expected = ReconciliationStatus.WARNING
+        if self.status != expected:
+            raise ValueError("Reconciliation outcome disagrees with frozen rules")
 
     @property
     def has_warnings(self) -> bool:

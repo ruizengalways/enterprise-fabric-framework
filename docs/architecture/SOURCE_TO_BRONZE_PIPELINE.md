@@ -333,8 +333,14 @@ The frozen SQL configuration controls execution even if the deployment environme
 Only the supported report and fail rules can reuse the captured data. Publication rejects
 filtered output. A future filtering rule would require its own approved Delta reference.
 Route ordinary stage failures to B6 with a bounded `BronzeRunError`. A failure before
-capture has no batch reference. Interrupted children without an outcome leave a missing
-terminal result for C to report. Keep publication serialized for each execution. A manifest
+capture has no batch reference. If B4 finishes the append but the manifest write raises,
+pass the `RECORD_MANIFEST` error and its `unconfirmed_manifest` to B6. B6 checks the execution,
+target, batch, completion state and any stored copy before preserving the manifest in a
+failed terminal result. This handoff cannot authorize publication or checkpoint advancement.
+Interrupted children without an outcome leave a missing terminal result for C to report.
+For an interrupted checkpoint response, follow the
+[confirmation procedure](SOURCE_TO_BRONZE_CONTROL_PLANE.md#confirming-a-checkpoint-after-an-interrupted-response).
+Keep publication serialized for each execution. A manifest
 check cannot exclude two concurrent appends or prove that an interrupted append never ran.
 
 ### Fabric

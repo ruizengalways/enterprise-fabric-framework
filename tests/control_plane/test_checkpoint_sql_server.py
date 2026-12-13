@@ -1453,3 +1453,175 @@ def test_split_full_continues_after_table_failure(live_manager, spark, checked_p
     assert failed.status == "FAILED" and failed.manifest is None
     assert succeeded.status == "SUCCEEDED" and succeeded.manifest.published_rows == 2
     assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=ids[1]) is None
+
+
+def _checked_config(manager, config):
+    manager._sql.execute("""
+        INSERT metadata.source_to_bronze_schema_policy (
+            source_to_bronze_config_id, schema_ref, schema_mode, schema_columns_json
+        ) VALUES (:id, N'orders', N'STRICT', N'[{"name":"order_id","data_type":"bigint","nullable":true}]');
+        INSERT metadata.source_to_bronze_dq_rule (
+            source_to_bronze_config_id, rule_id, rule_order, capability_ref, column_names_json, severity, failure_action
+        ) VALUES (:id, N'required', 0, N'not_null@1', N'["order_id"]', N'CRITICAL', N'FAIL');
+    """, {"id": config})
+
+
+@pytest.mark.parametrize("stage", ["schema", "quality"])
+@pytest.mark.parametrize("started", [False, True])
+def test_checks_require_capture(live_manager, config, stage, started):
+    from enterprise_fabric_framework.quality import QualityRunResult
+    from enterprise_fabric_framework.schema import SchemaValidationResult
+
+    _checked_config(live_manager, config)
+    specs = live_manager.load_configurations(source_to_bronze_config_ids=[config])
+    run = live_manager.prepare_execution(specs).pipeline_run_id
+    key = dict(pipeline_run_id=run, source_to_bronze_config_id=config)
+    if started:
+        live_manager.start_table(**key, requires_checkpoint=True)
+    with pytest.raises(Exception, match="capture"):
+        if stage == "schema":
+            live_manager.record_schema_result(SchemaValidationResult(
+                **key, schema_ref="orders", status="PASSED", actual_columns=(),
+            ))
+        else:
+            live_manager.record_quality_result(QualityRunResult(
+                **key, overall_status="PASSED", rule_results=(), evaluated_rows=0, accepted_rows=0,
+            ))
+
+
+def test_schema_commit_requires_frozen_reference(live_manager, config):
+    from enterprise_fabric_framework.schema import SchemaValidationResult
+
+    _checked_config(live_manager, config)
+    call = _prepare(live_manager, config, 0, features=BronzeFeatures(data_quality=False))
+    key = dict(pipeline_run_id=call["pipeline_run_id"], source_to_bronze_config_id=config)
+    result = SchemaValidationResult(**key, schema_ref="orders", status="PASSED", actual_columns=())
+    with pytest.raises(Exception, match="schema|Schema"):
+        live_manager.record_schema_result(result.model_copy(update={"schema_ref": "ORDERS"}))
+    live_manager.record_schema_result(result)
+    # An existing row written by an older SQL profile must not qualify for commit.
+    live_manager._sql.execute("""
+        UPDATE control.source_to_bronze_schema_result SET schema_ref=N'ORDERS'
+        WHERE pipeline_run_id=:run
+    """, {"run": call["pipeline_run_id"]})
+    with pytest.raises(Exception, match="Checkpoint requires"):
+        live_manager.commit_checkpoint(**call)
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None
+
+
+def test_missing_quality_rule_cannot_be_reused(live_manager, config):
+    from enterprise_fabric_framework.quality import QualityRunResult
+
+    _checked_config(live_manager, config)
+    call = _prepare(live_manager, config, 0, features=BronzeFeatures(schema_enabled=False))
+    with pytest.raises(Exception, match="rule"):
+        live_manager.record_quality_result(QualityRunResult(
+            pipeline_run_id=call["pipeline_run_id"], source_to_bronze_config_id=config,
+            overall_status="PASSED", rule_results=(), evaluated_rows=0, accepted_rows=0,
+        ))
+
+
+def test_committed_checkpoint_rejects_stale_failure(live_manager, config, monkeypatch):
+    from examples.source_to_bronze.postgresql_multi_activity import finalize_table
+
+    monkeypatch.setattr(finalize_table, "control_plane", lambda: live_manager)
+    call = _prepare(live_manager, config, 0)
+    live_manager.commit_checkpoint(**call)
+    with pytest.raises(Exception, match="committed"):
+        finalize_table.finalize_table(call["pipeline_run_id"], config,
+                                      error=BronzeRunError(code="READ_SOURCE_FAILED", stage="READ_SOURCE"))
+    assert finalize_table.finalize_table(**call)["status"] == "SUCCEEDED"
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config).row_version == 1
+
+
+@pytest.mark.parametrize("failure", ["lost_commit_response", "manifest_write"])
+def test_delivery_response_faults(live_manager, checked_postgres, spark, monkeypatch, failure):
+    from examples.source_to_bronze.postgresql_single_activity.ingest_postgresql_to_bronze import ingest_postgresql
+    from examples.source_to_bronze.postgresql_multi_activity.run_local import run_local
+
+    config, _, root = checked_postgres
+    args = dict(execution_group_id=None, source_to_bronze_config_ids=[config],
+                features=BronzeFeatures(schema_enabled=False, data_quality=False, staging_root=root))
+    cls = type(live_manager)
+    commit = cls.commit_checkpoint
+
+    def lose_response(self, **kwargs):
+        commit(self, **kwargs)
+        raise ConnectionError("response lost after commit")
+
+    appended = None
+
+    def fail_record(self, execution, manifest):
+        nonlocal appended
+        appended = manifest
+        raise ConnectionError("manifest not recorded")
+
+    if failure == "lost_commit_response":
+        monkeypatch.setattr(cls, "commit_checkpoint", lose_response)
+        outcome = ingest_postgresql(**args)
+        assert outcome.status == "SUCCEEDED"
+        assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config).row_version == 1
+    else:
+        monkeypatch.setattr(cls, "record_bronze_manifest_result", fail_record)
+        group = run_local(mode="in-process", **args)
+        result, = live_manager.load_table_results(group["pipeline_run_id"])
+        assert result.status == "FAILED" and result.error.stage == "RECORD_MANIFEST"
+        assert result.manifest.batch_ref == result.source_read.batch_ref
+        assert result.manifest.published_rows == result.source_read.selected_rows == 2
+        assert result.manifest == appended
+        if result.manifest.commit_evidence_status == "AVAILABLE":
+            assert result.manifest.delta_version == spark.sql(f"DESCRIBE HISTORY {config} LIMIT 1").first().version
+        else:
+            assert result.manifest.commit_evidence_status == "UNAVAILABLE" and result.manifest.delta_version is None
+        assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None
+    assert spark.table(config).count() == 2
+
+
+def test_checkpoint_confirmation_is_batch_specific(live_manager, config):
+    call = _prepare(live_manager, config, 0)
+    assert not live_manager.checkpoint_committed(**call)
+    live_manager.commit_checkpoint(**call)
+    live_manager.commit_checkpoint(**_prepare(live_manager, config, 1, candidate_id=2))
+    assert live_manager.checkpoint_committed(**call)
+    with pytest.raises(LookupError):
+        live_manager.checkpoint_committed(**(call | {"batch_ref": call["batch_ref"].upper()}))
+
+
+def test_sql_rejects_inconsistent_reconciliation_rules(live_manager, config):
+    from enterprise_fabric_framework.reconciliation import ReconciliationRuleResult
+
+    live_manager._sql.execute("""
+        INSERT metadata.source_to_bronze_reconciliation_rule (
+            source_to_bronze_config_id, rule_id, rule_order, capability_ref, severity, failure_action
+        ) VALUES (:id, N'balance', 0, N'row_count_balance@1', N'CRITICAL', N'FAIL')
+    """, {"id": config})
+    call = _prepare(live_manager, config, 0, record_publication=False)
+    execution = live_manager.load_prepared_execution(call["pipeline_run_id"], config)
+    live_manager.record_bronze_manifest_result(execution, BronzeManifestResult(
+        **call, bronze_target=config, completion_state="COMPLETE", selected_rows=2, published_rows=1,
+    ))
+    failed = ReconciliationRuleResult(rule_id="balance", passed=False, expected_rows=2, actual_rows=1)
+    for details in ((), (failed,)):
+        with pytest.raises(Exception, match="rule"):
+            live_manager.record_reconciliation_result(ReconciliationResult(
+                pipeline_run_id=call["pipeline_run_id"], source_to_bronze_config_id=config, status="PASSED",
+                rule_results=details,
+            ), batch_ref=call["batch_ref"])
+    with pytest.raises(Exception, match="Checkpoint requires"):
+        live_manager.commit_checkpoint(**call)
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None
+
+
+def test_split_manifest_error_process_handoff(live_manager, config, postgres_source):
+    from examples.source_to_bronze.postgresql_multi_activity import run_local
+
+    call = _prepare(live_manager, config, 0, record_publication=False)
+    manifest = BronzeManifestResult(
+        **call, bronze_target=config, completion_state="COMPLETE", selected_rows=2, published_rows=2,
+    )
+    error = BronzeRunError(stage="RECORD_MANIFEST", code="RECORD_MANIFEST_FAILED")
+    result = run_local._child(run_local.finalize_table, **call, error=error, unconfirmed_manifest=manifest)
+    assert result["status"] == "FAILED"
+    table, = live_manager.load_table_results(call["pipeline_run_id"])
+    assert table.manifest == manifest and table.error == error
+    assert live_manager.fetch_source_checkpoint(source_to_bronze_config_id=config) is None

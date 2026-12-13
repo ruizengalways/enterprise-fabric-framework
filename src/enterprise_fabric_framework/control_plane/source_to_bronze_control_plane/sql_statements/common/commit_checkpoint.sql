@@ -5,12 +5,14 @@ DECLARE @run_id nvarchar(max) = :pipeline_run_id;
 DECLARE @config_id nvarchar(max) = :source_to_bronze_config_id;
 DECLARE @batch_ref nvarchar(max) = :batch_ref;
 DECLARE @expected bigint, @status nvarchar(32), @requires_checkpoint bit, @committed bit;
+DECLARE @schema_ref nvarchar(4000);
 DECLARE @reconciliation nvarchar(4000), @schema_enabled nvarchar(4000), @data_quality nvarchar(4000);
 DECLARE @cursor_schema_ref nvarchar(128), @cursor_payload nvarchar(max);
 
 SELECT @status = status, @requires_checkpoint = requires_checkpoint, @committed = checkpoint_committed,
        @expected = checkpoint_read_version, @cursor_schema_ref = next_cursor_schema_ref,
        @cursor_payload = next_cursor_payload,
+       @schema_ref = JSON_VALUE(execution_spec_json, '$.schema_policy.schema_ref'),
        @schema_enabled = COALESCE(JSON_VALUE(execution_spec_json, '$.features.schema_enabled'), N'true'),
        @data_quality = COALESCE(JSON_VALUE(execution_spec_json, '$.features.data_quality'), N'true'),
        @reconciliation = COALESCE(JSON_VALUE(execution_spec_json, '$.features.reconciliation'), N'true')
@@ -41,7 +43,8 @@ IF NOT EXISTS (
         ON d.pipeline_run_id = m.pipeline_run_id AND d.source_to_bronze_config_id = m.source_to_bronze_config_id
     WHERE m.pipeline_run_id = @run_id AND m.source_to_bronze_config_id = @config_id
         AND m.batch_ref = @batch_ref AND m.completion_state = N'COMPLETE' AND q.passed = 1
-        AND (@schema_enabled = N'false' OR s.status = N'PASSED')
+        AND (@schema_enabled = N'false' OR (s.status = N'PASSED'
+            AND CONVERT(varbinary(max), s.schema_ref) = CONVERT(varbinary(max), @schema_ref)))
         AND (@data_quality = N'false' OR d.overall_status IN (N'PASSED', N'WARNING'))
         AND (
             (@reconciliation = N'true' AND q.status IN (N'PASSED', N'WARNING'))

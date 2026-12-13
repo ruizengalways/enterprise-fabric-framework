@@ -117,3 +117,39 @@ def test_split_finalizer_never_advances_on_failed_or_missing_evidence(monkeypatc
             finalize_table.finalize_table(**key, batch_ref=batch)
         manager.commit_checkpoint.assert_not_called()
         manager.record_bronze_run_result.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["in-process", "subprocess"])
+def test_empty_selection_rejected_before_dispatch(monkeypatch, mode):
+    dispatch = Mock(side_effect=AssertionError("invalid selection reached a child"))
+    monkeypatch.setattr(run_local, "_child", dispatch)
+    with pytest.raises(ValueError, match="nonempty"):
+        run_local.run_local(mode=mode, execution_group_id="daily", source_to_bronze_config_ids=[],
+                            features=BronzeFeatures(staging_root="/stage"))
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["success", "wrong_batch", "conflict"])
+def test_unconfirmed_manifest_only_preserves_matching_error_evidence(monkeypatch, case):
+    from examples.source_to_bronze.postgresql_multi_activity import finalize_table
+    from enterprise_fabric_framework.producer.contracts import BronzeManifestResult, BronzeRunError
+    from tests.helpers import execution
+
+    table = execution(incremental=True)
+    key = dict(pipeline_run_id=table.pipeline_run_id, source_to_bronze_config_id="orders",
+               batch_ref="batch://" + "1" * 64)
+    manifest = BronzeManifestResult(**key, bronze_target=table.execution_spec.bronze_target,
+                                    completion_state="COMPLETE", published_rows=2)
+    manager = Mock()
+    monkeypatch.setattr(finalize_table, "control_plane", lambda: manager)
+    manager.load_prepared_execution.return_value = table
+    manager.load_bronze_manifest.return_value = (
+        manifest.model_copy(update={"published_rows": 1}) if case == "conflict" else None
+    )
+    if case == "wrong_batch":
+        manifest = manifest.model_copy(update={"batch_ref": "batch://" + "2" * 64})
+    error = None if case == "success" else BronzeRunError(code="RECORD_MANIFEST_FAILED", stage="RECORD_MANIFEST")
+    with pytest.raises(ValueError, match="Unconfirmed manifest"):
+        finalize_table.finalize_table(**key, error=error, unconfirmed_manifest=manifest)
+    manager.commit_checkpoint.assert_not_called()
+    manager.record_bronze_run_result.assert_not_called()

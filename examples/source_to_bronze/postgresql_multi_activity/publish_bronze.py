@@ -3,7 +3,7 @@ from enterprise_fabric_framework.producer.runtime import prepare_publication, pu
 from enterprise_fabric_framework.producer.writers import DefaultBronzeWriterResolver, SparkDeltaCommitEvidenceResolver
 from enterprise_fabric_framework.quality import QualityEvaluation
 
-from ._cli import activity_cli
+from ._cli import ManifestRecordError, activity_cli
 from ._runtime import control_plane, staged_frame
 
 
@@ -37,7 +37,10 @@ def publish_bronze_activity(pipeline_run_id: str, source_to_bronze_config_id: st
             user_metadata=manager.build_commit_metadata(execution, batch_ref=batch_ref),
             commit_evidence_resolver=SparkDeltaCommitEvidenceResolver(),
         )
-        manager.record_bronze_manifest_result(execution, manifest)
+        try:
+            manager.record_bronze_manifest_result(execution, manifest)
+        except Exception as error:
+            raise ManifestRecordError(manifest) from error
     if manifest.completion_state != "COMPLETE":
         raise RuntimeError("Incomplete publication requires inspection")
     return dict(status=manifest.completion_state, published_rows=manifest.published_rows)

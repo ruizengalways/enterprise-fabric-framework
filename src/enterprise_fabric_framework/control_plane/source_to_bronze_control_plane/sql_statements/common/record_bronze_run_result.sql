@@ -7,8 +7,9 @@ DECLARE @config_id nvarchar(4000) = JSON_VALUE(@payload_json, '$.source_to_bronz
 DECLARE @status nvarchar(32) = JSON_VALUE(@payload_json, '$.status');
 DECLARE @hash char(64) = CONVERT(varchar(64), HASHBYTES('SHA2_256', CONVERT(varbinary(max), @payload_json)), 2);
 
+DECLARE @committed bit;
 DECLARE @recorded_hash char(64), @current_status nvarchar(32);
-SELECT @recorded_hash = result_payload_hash, @current_status = status
+SELECT @committed = checkpoint_committed, @recorded_hash = result_payload_hash, @current_status = status
 FROM control.source_to_bronze_run WITH (UPDLOCK, HOLDLOCK)
 WHERE pipeline_run_id = @pipeline_run_id AND source_to_bronze_config_id = @config_id
     AND CONVERT(varbinary(max), pipeline_run_id) = CONVERT(varbinary(max), @pipeline_run_id)
@@ -22,6 +23,9 @@ BEGIN
         THROW 51013, 'Conflicting terminal-result replay.', 1;
     RETURN;
 END;
+
+IF @committed = 1 AND @status IN (N'FAILED', N'DEFERRED')
+    THROW 51134, 'Cannot fail a table after its checkpoint was committed.', 1;
 
 -- A duplicate launcher may fail preflight before it reaches start_table.
 IF @current_status = N'RUNNING' AND (
@@ -66,7 +70,10 @@ IF @status IN (N'SUCCEEDED', N'SUCCEEDED_WITH_WARNINGS') AND NOT EXISTS (
               AND q.status IN (N'PASSED', N'WARNING'))
           OR (JSON_VALUE(r.execution_spec_json, '$.features.reconciliation') = N'false' AND q.status = N'SKIPPED'))
         AND (COALESCE(JSON_VALUE(r.execution_spec_json, '$.features.schema_enabled'), N'true') = N'false'
-          OR (s.status = N'PASSED' AND CONVERT(varbinary(max), JSON_QUERY(@payload_json, '$.schema_validation'))
+          OR (s.status = N'PASSED'
+              AND CONVERT(varbinary(max), s.schema_ref)
+                  = CONVERT(varbinary(max), JSON_VALUE(r.execution_spec_json, '$.schema_policy.schema_ref'))
+              AND CONVERT(varbinary(max), JSON_QUERY(@payload_json, '$.schema_validation'))
               = CONVERT(varbinary(max), s.result_json)))
         AND (COALESCE(JSON_VALUE(r.execution_spec_json, '$.features.data_quality'), N'true') = N'false'
           OR (d.overall_status IN (N'PASSED', N'WARNING') AND CONVERT(varbinary(max), JSON_QUERY(@payload_json, '$.quality'))

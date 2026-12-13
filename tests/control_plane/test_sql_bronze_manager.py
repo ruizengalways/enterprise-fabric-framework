@@ -257,7 +257,7 @@ def test_finalize_rejects_incomplete_or_inconsistent_projection_before_writing(d
 
 @pytest.mark.parametrize("operation", [
     "start_table", "load_prepared_execution", "load_table_results", "record_execution_group_result",
-    "record_captured_batch", "load_staging_evidence",
+    "record_captured_batch", "load_staging_evidence", "load_checkpoint_commit",
     "load_schema_result", "load_quality_result", "load_bronze_manifest", "load_reconciliation_result",
 ])
 def test_company_profile_requires_all_handoff_operations(tmp_path, operation):
@@ -327,3 +327,29 @@ def test_reconciliation_read_checks_embedded_identity(db, field):
     cursor.fetchone.side_effect = [tuple(row.values()), None]
     with pytest.raises(ValueError, match="another"):
         sql_manager().load_reconciliation_result(table, batch_ref=key["batch_ref"])
+
+
+@pytest.mark.parametrize("detail", ["missing", "wrong_severity", "failed_required", "wrong_count", "report"])
+def test_restored_quality_must_match_frozen_rules(db, detail):
+    _, cursor = db
+    report = detail == "report"
+    rule = dict(rule_id="key", capability_ref="not_null@1", rule_order=0, column_names=["id"],
+                severity="WARNING" if report else "CRITICAL", failure_action="REPORT" if report else "FAIL")
+    table = execution(features={"data_quality": True}, quality_rules=[rule])
+    key = dict(pipeline_run_id=table.pipeline_run_id, source_to_bronze_config_id="orders")
+    failed = report or detail == "failed_required"
+    item = dict(rule_id="key", status="FAILED" if failed else "PASSED",
+                severity="WARNING" if detail == "wrong_severity" else rule["severity"],
+                passed_rows=0 if failed else 1, failed_rows=int(failed))
+    payload = dict(**key, overall_status="WARNING" if report else "PASSED",
+                   evaluated_rows=2 if detail == "wrong_count" else 1,
+                   rule_results=[] if detail == "missing" else [item])
+    ref = "batch://" + "a" * 64
+    row = dict(**key, batch_ref=ref, status="RUNNING", result_json=json.dumps(payload))
+    cursor.description = tuple((name,) for name in row)
+    cursor.fetchone.side_effect = [tuple(row.values()), None]
+    if report:
+        assert sql_manager().load_quality_result(table, batch_ref=ref, running=True).has_warnings
+    else:
+        with pytest.raises(ValueError, match="rule"):
+            sql_manager().load_quality_result(table, batch_ref=ref, running=True)

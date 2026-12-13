@@ -412,6 +412,20 @@ class BronzeControlPlaneManager(ABC):
             validate=validate,
         )
 
+    def checkpoint_committed(
+        self, *, pipeline_run_id: str, source_to_bronze_config_id: str, batch_ref: str,
+    ) -> bool:
+        """Confirm this batch's outcome even if a later run now owns the checkpoint."""
+        key = dict(pipeline_run_id=pipeline_run_id, source_to_bronze_config_id=source_to_bronze_config_id,
+                   batch_ref=batch_ref)
+        row = self._sql.fetch_one(self._statements["load_checkpoint_commit"], key)
+        if row is None or any(row.get(k) != v for k, v in key.items()):
+            raise LookupError("No matching incremental capture for checkpoint confirmation")
+        flag = row.get("checkpoint_committed")
+        if type(flag) is not int or flag not in (0, 1):
+            raise RuntimeError("Invalid checkpoint commit flag")
+        return flag == 1
+
     def _stage_payload(
         self, operation: str, execution: PreparedBronzeExecution, batch_ref: str, running: bool,
     ) -> dict[str, Any] | None:
@@ -450,7 +464,11 @@ class BronzeControlPlaneManager(ABC):
         self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
     ) -> QualityRunResult | None:
         data = self._stage_payload("load_quality_result", execution, batch_ref, running)
-        return QualityRunResult.model_validate(data) if data is not None else None
+        if data is None:
+            return None
+        result = QualityRunResult.model_validate(data)
+        result.validate_rules(execution.execution_spec.quality_rules)
+        return result
 
     def load_bronze_manifest(
         self, execution: PreparedBronzeExecution, *, batch_ref: str, running: bool = False,
@@ -471,7 +489,9 @@ class BronzeControlPlaneManager(ABC):
             return None
         if data.pop("batch_ref", None) != batch_ref:
             raise ValueError("Reconciliation belongs to another batch")
-        return ReconciliationResult.model_validate(data)
+        result = ReconciliationResult.model_validate(data)
+        result.validate_rules(execution.execution_spec.reconciliation_rules)
+        return result
 
     def record_schema_result(self, result: SchemaValidationResult) -> None:
         self._write("record_schema_result", {"payload_json": result.to_json()})

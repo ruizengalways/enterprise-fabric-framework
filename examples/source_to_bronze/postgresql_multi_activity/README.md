@@ -51,7 +51,10 @@ it to `--output-file`. Use a different output path per invocation when running c
 
 An ordinary B1–B5 CLI failure returns a nonzero exit code and a JSON `error` object.
 Pass that object as JSON via `--error` to `finalize_table` with the table key and, after
-capture, the batch reference. The failed terminal result also exits nonzero. Continue with
+capture, the batch reference. If B4 returns `unconfirmed_manifest`, pass that JSON object
+as `--unconfirmed-manifest` alongside `--error`. In Python, catch `ManifestRecordError`
+and pass `error=exc.as_contract(), unconfirmed_manifest=exc.manifest` to `finalize_table`.
+The failed terminal result also exits nonzero. Continue with
 the remaining tables and run `finalize_group` once they finish. The local launcher handles
 these branches automatically. If a process disappears, inspect the missing execution in SQL.
 Never automatically retry an uncertain append. Check the manifest and Delta history first.

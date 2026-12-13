@@ -57,7 +57,9 @@ def test_evidence_order_and_stop_points(postgres_launcher, run_tables, failure, 
         valid_dataframe=frame, quarantine_dataframe=None,
         result=QualityRunResult(
             pipeline_run_id="run-1", overall_status="FAILED" if failure == "dq_block" else "PASSED",
-            rule_results=(), evaluated_rows=3, accepted_rows=3,
+            rule_results=(dict(rule_id="key", status="FAILED" if failure == "dq_block" else "PASSED",
+                               passed_rows=2 if failure == "dq_block" else 3, failed_rows=int(failure == "dq_block")),),
+            evaluated_rows=3, accepted_rows=2 if failure == "dq_block" else 3,
         ),
     )
     order = [
@@ -591,3 +593,66 @@ def test_reader_cannot_change_validated_options_during_capture(postgres_launcher
     manager.record_captured_batch.assert_not_called()
     writer.return_value.write.assert_not_called()
     manager.commit_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("evidence", ["failed", "missing", "duplicate", "wrong_rule"])
+def test_inconsistent_rule_evidence_blocks_checkpoint(postgres_launcher, run_tables, evidence):
+    from enterprise_fabric_framework.reconciliation import ReconciliationRuleResult
+    from tests.helpers import spark_frame
+
+    manager, _, _ = postgres_launcher
+    table = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False),
+        reconciliation_rules=[dict(rule_id="balance", capability_ref="row_count_balance@1", rule_order=0)],
+    )
+    rule = ReconciliationRuleResult(
+        rule_id="wrong" if evidence == "wrong_rule" else "balance", passed=evidence != "failed",
+    )
+    result = ReconciliationResult(pipeline_run_id="run-1", status="PASSED", rule_results=())
+    details = {"missing": (), "duplicate": (rule, rule)}.get(evidence, (rule,))
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=spark_frame()),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve"),
+        patch.object(bronze.DefaultReconciliationEvaluatorResolver, "resolve") as resolver,
+    ):
+        resolver.return_value.evaluate.return_value = result.model_copy(update={"rule_results": details})
+        outcome, = run_tables(table).run_results
+    assert outcome.status == "FAILED" and outcome.error.stage == "RECONCILE"
+    assert outcome.manifest.completion_state == "COMPLETE"
+    manager.commit_checkpoint.assert_not_called()
+    manager.record_reconciliation_result.assert_not_called()
+
+
+@pytest.mark.parametrize("confirmed", [True, False, None])
+def test_checkpoint_confirmation_after_connection_error(postgres_launcher, run_tables, confirmed):
+    from tests.helpers import spark_frame
+
+    manager, _, _ = postgres_launcher
+    table = postgres_execution(
+        "orders", read_mode="INCREMENTAL", cursor_column="modified_at",
+        initial_value="2025-01-01T00:00:00Z",
+        features=BronzeFeatures(schema_enabled=False, data_quality=False, reconciliation=False),
+    )
+    manager.commit_checkpoint.side_effect = ConnectionError("lost response")
+    if confirmed is None:
+        manager.checkpoint_committed.side_effect = ConnectionError("still unavailable")
+    else:
+        manager.checkpoint_committed.return_value = confirmed
+    with (
+        patch.object(JdbcReader, "read_watermark", return_value=spark_frame()),
+        patch.object(bronze.DefaultBronzeWriterResolver, "resolve") as writers,
+    ):
+        if confirmed is None:
+            with pytest.raises(bronze.CheckpointOutcomeUnknownError):
+                run_tables(table)
+            manager.record_bronze_run_result.assert_not_called()
+            manager.record_execution_group_result.assert_not_called()
+        else:
+            result, = run_tables(table).run_results
+            assert result.status == ("SUCCEEDED" if confirmed else "FAILED")
+            assert result.manifest.completion_state == "COMPLETE"
+    writers.return_value.write.assert_called_once()
+    manager.commit_checkpoint.assert_called_once()
+    manager.checkpoint_committed.assert_called_once_with(**manager.commit_checkpoint.call_args.kwargs)

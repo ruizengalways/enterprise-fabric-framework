@@ -550,7 +550,8 @@ def test_watermark_with_only_dq_consumes_checked_frame_and_reuses_counts(postgre
     frame = Mock()
     frame.persist.return_value = frame
     evaluation = QualityEvaluation(valid_dataframe=Mock(), quarantine_dataframe=None, result=QualityRunResult(
-        pipeline_run_id="run-1", overall_status="PASSED", rule_results=(), evaluated_rows=3, accepted_rows=3,
+        pipeline_run_id="run-1", overall_status="PASSED", evaluated_rows=3, accepted_rows=3,
+        rule_results=(dict(rule_id="key", status="PASSED", passed_rows=3, failed_rows=0),),
     ))
     with (
         patch.object(JdbcReader, "read_watermark", return_value=frame),

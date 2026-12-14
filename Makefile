@@ -8,5 +8,4 @@ START_DEV := $(COMPOSE) up --wait dev
 
 include $(PROJECT_DIR)/make/dev.mk
 include $(PROJECT_DIR)/make/control-db.mk
-include $(PROJECT_DIR)/make/mssql-cdc.mk
-include $(PROJECT_DIR)/make/postgres-cdc.mk
+include $(PROJECT_DIR)/make/cdc.mk

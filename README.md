@@ -71,14 +71,17 @@ Run `make control-db` to create `fabric_control` and install the `metadata` and 
 from [`init/control_plane`](init/control_plane). The Compose volume `sql-data` persists the database
 across stops and container recreation.
 
-`sql-init` runs as a one-shot service. Its creation scripts preserve existing tables and rows.
+`mssql-control-plane-init` runs as a one-shot service. Its creation scripts preserve existing tables and rows.
 For a changed development schema, use a fresh control database. To recreate a disposable
 `fabric_control`, first close active sessions and run `make purge-control-db`, then
 `make control-db`. The purge deletes all tables and data in that database.
 
 Connect from a local SQL client to `127.0.0.1,1433` with database `fabric_control`, user `sa`,
 and the local password in [`compose.yaml`](compose.yaml). Set `FABRIC_CONTROL_SQL_PORT` if port
-1433 is in use. From the Compose network the SQL address is `sql,1433`.
+1433 is in use. From the Compose network the SQL address is `mssql,1433`.
+
+When upgrading from the old `sql` service, stop its container before starting `mssql`.
+Both services use the same `sql-data` volume. Keep the volume to retain existing databases.
 
 ### Development dataset seeds
 
@@ -89,69 +92,60 @@ changes. Public sources with live data need no content seed.
 | Dataset | Control plane | Content |
 |---|---|---|
 | `local_mssql` | [FULL and INCREMENTAL (TIMESTAMP) configurations](init/seeds/local_mssql/control_plane/source_to_bronze.sql) and [customer LSN and TIMESTAMP configurations](init/seeds/local_mssql/control_plane/cdc.sql) | [Sample records](init/seeds/local_mssql/content/records.sql) and [customer CDC fixtures](init/seeds/local_mssql/content/cdc) |
-| `local_postgresql` | [FULL and INCREMENTAL (TIMESTAMP) configurations](init/seeds/local_postgresql/control_plane/source_to_bronze.sql) | [Customer fixtures and change simulation](init/seeds/local_postgresql/content) |
+| `local_postgresql` | [FULL and INCREMENTAL (TIMESTAMP) configurations](init/seeds/local_postgresql/control_plane/source_to_bronze.sql) | [Customer fixtures and change simulation](init/seeds/local_postgresql/content/cdc) |
+
+### Inspect local customer changes
+
+Run these targets from the repository root. Each target starts the selected database if
+needed and runs its setup script. Repeating setup preserves existing customer changes.
+The commands use `sqlcmd` or `psql` inside the database container. They need no Spark session
+and do not publish to Bronze or advance checkpoints.
+
+| Operation | SQL Server | PostgreSQL |
+|---|---|---|
+| Start and initialize | `make mssql-cdc` | `make postgres-cdc` |
+| Show current rows | `make mssql-cdc-show` | `make postgres-cdc-show` |
+| Show before, apply one transaction, show after | `make mssql-cdc-step` | `make postgres-cdc-step` |
+| Apply a transaction every three seconds until Ctrl+C | `make mssql-cdc-changes` | `make postgres-cdc-changes` |
+
+For a quick comparison, run either `step` command on its own. The first step on fresh
+tables changes customer 1 from `active` to `paused`, inserts customer 3 and deletes customer 2.
+Compare the two tables in the `AFTER` output. Customer 2 disappears from `customer`.
+In `customer_soft_delete` the row remains with `is_deleted` set and a new `updated_at`.
+Subsequent steps toggle customer 1, insert a new ID and remove the oldest other active customer.
+
+For continuous changes, run `changes` in one terminal and `show` in another. Stop the loop
+before using `step` to isolate a single change. The SQL commands replace the previous
+Spark inspection scripts and display current rows in customer ID order with UTC timestamps.
 
 ### Local MSSQL CDC
 
-Run one paired change transaction, then inspect the two source reads with Spark.
-
-```bash
-make mssql-cdc-step
-make mssql-cdc-read
-```
-
-`make dev-local-mssql` initializes the `local_mssql_cdc` source database. Use `make mssql-cdc`
-to initialize that source by itself.
-`make mssql-cdc-changes` applies a transaction every three seconds until interrupted. Each
-transaction flips customer 1's status, inserts a customer and removes the oldest other active
-customer. The same keys and UTC timestamps are used across both fixtures.
-
-| Read | Source and result |
-|---|---|
-| Native CDC | `dbo.customer` physically deletes the row. The reader exposes its change images in the selected LSN interval. |
-| JDBC watermark | `dbo.customer_soft_delete` retains the deleted row and updates `updated_at`. The reader exposes matching rows and their `is_deleted` flags. |
-
-Run `make mssql-cdc-ingest` to ingest the local CDC and watermark fixtures through the
-managed launcher. Native CDC capture is asynchronous. The inspection command displays retained CDC images and inferred watermark change
-types in Spark. Its default
-JDBC interval runs from 2000-01-01 UTC to the start of the read. To try a narrower interval, run
-`docker compose exec dev python dev/mssql_cdc/read.py --since 2026-01-01T00:00:00Z`,
-substituting the UTC timestamp from which to read.
+`make dev-local-mssql` also prepares the `local_mssql_cdc` database and registers both
+customer configurations. Run `make mssql-cdc-ingest` for managed ingestion.
+Native CDC capture on `dbo.customer` is asynchronous, so new events can appear after the
+source rows have changed. The JDBC watermark read uses `dbo.customer_soft_delete.updated_at`.
 
 ### Local PostgreSQL CDC
 
-Start the PostgreSQL development environment and open its source SQL prompt from the repository root.
+`make dev-local-postgres` also prepares the `source_fixture` database and registers the
+PostgreSQL configurations. To open a source SQL prompt, run the following command.
 
 ```bash
-make dev-local-postgres
 docker compose exec postgres-cdc psql -U source_test -d source_fixture
 ```
 
-Run `TABLE public.customer;` to see the table with hard deletes, or query
-`SELECT * FROM public.customer_soft_delete ORDER BY customer_id;` to see rows retained with
-`is_deleted = true`. Enter `\watch 2` in `psql` to repeat the previous query every two seconds.
-A desktop SQL client can connect to `127.0.0.1:5432`, database
-`source_fixture`, using `source_test` and `source_test_local_only`. Set `FABRIC_POSTGRES_CDC_PORT`
-in the Docker `.env` to use a different host port.
-
-In another terminal, start automatic changes with `make postgres-cdc-changes` and press Ctrl+C
-to stop. Every three seconds, the [mutation SQL](init/seeds/local_postgresql/content/mutate.sql) flips customer
-1's status, inserts a new customer and removes the oldest other active customer in each table.
-`public.customer` physically deletes that row. `public.customer_soft_delete` keeps it, sets
-`is_deleted = true`, and updates `updated_at` so the marker is visible to a JDBC watermark read.
-Use `updated_at` as the watermark for both tables. `make postgres-cdc` starts the PostgreSQL
-fixture by itself and applies the fixture scripts to existing databases as well.
-
-Run `make postgres-cdc-read` to show the latest changes within a fixed WAL boundary through
-the Spark reader. You can also inspect the raw decoded events directly in `psql`.
+A desktop SQL client can connect to `127.0.0.1:5432`, database `source_fixture`, using
+`source_test` and `source_test_local_only`. Set `FABRIC_POSTGRES_CDC_PORT` in the Docker
+`.env` to use a different host port. To inspect decoded events without advancing the
+`customer_cdc` slot, run the query in `psql`.
 
 ```sql
 SELECT lsn, xid, data
 FROM pg_logical_slot_peek_changes('customer_cdc', pg_current_wal_flush_lsn(), NULL);
 ```
 
-Both development reads preserve the slot position for replay. The slot retains WAL, so use this
-fixture for short local runs. See the [reader contract](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers).
+The slot retains WAL, so use this fixture for short local runs. See the
+[reader contract](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#standalone-source-tools).
 
 ### Compose data storage
 

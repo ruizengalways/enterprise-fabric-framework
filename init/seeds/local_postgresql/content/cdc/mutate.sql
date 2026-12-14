@@ -4,7 +4,7 @@ WITH updated AS (
     SET status = CASE status WHEN 'active' THEN 'paused' ELSE 'active' END,
         updated_at = clock_timestamp()
     WHERE customer_id = 1
-    RETURNING status
+    RETURNING customer_id
 ), inserted AS (
     INSERT INTO public.customer (status) VALUES ('new')
     RETURNING customer_id
@@ -17,7 +17,7 @@ WITH updated AS (
     SET status = CASE status WHEN 'active' THEN 'paused' ELSE 'active' END,
         updated_at = clock_timestamp()
     WHERE customer_id = 1
-    RETURNING status
+    RETURNING customer_id
 ), soft_inserted AS (
     INSERT INTO public.customer_soft_delete (status) VALUES ('new')
     RETURNING customer_id
@@ -30,10 +30,12 @@ WITH updated AS (
     )
     RETURNING customer_id
 )
-SELECT (SELECT status FROM updated) AS hard_table_status,
-       (SELECT customer_id FROM inserted) AS hard_table_inserted_id,
-       (SELECT customer_id FROM deleted) AS hard_table_deleted_id,
-       (SELECT status FROM soft_updated) AS soft_table_status,
-       (SELECT customer_id FROM soft_inserted) AS soft_table_inserted_id,
-       (SELECT customer_id FROM soft_deleted) AS soft_table_marked_id
-\watch 3
+SELECT 'customer' AS table_name,
+       (SELECT customer_id FROM updated) AS updated_id,
+       (SELECT customer_id FROM inserted) AS inserted_id,
+       (SELECT customer_id FROM deleted) AS deleted_id
+UNION ALL
+SELECT 'customer_soft_delete',
+       (SELECT customer_id FROM soft_updated),
+       (SELECT customer_id FROM soft_inserted),
+       (SELECT customer_id FROM soft_deleted);

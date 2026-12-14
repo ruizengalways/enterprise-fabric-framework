@@ -40,5 +40,4 @@ WHERE customer_id = @deleted_id;
 
 COMMIT TRANSACTION;
 
-SELECT @changed_at AS changed_at_utc, @anchor_id AS updated_customer_id,
-       @inserted_id AS inserted_customer_id, @deleted_id AS deleted_customer_id;
+SELECT @anchor_id AS updated_id, @inserted_id AS inserted_id, @deleted_id AS deleted_id;

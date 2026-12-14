@@ -595,8 +595,9 @@ readers currently provide a connection check through their respective protocols.
 returns row changes for a `schema.table` through a fixed flushed WAL position, optionally excluding
 transactions through a previous position. The pair `commit_position`, `change_sequence` orders and
 identifies events within the source. The decoded row images remain in their native text form. Reads
-peek at the slot without acknowledging changes. This method is used by the
-[standalone PostgreSQL fixture](../../README.md#local-postgresql-cdc).
+peek at the slot without acknowledging changes. The
+[local PostgreSQL fixture](../../README.md#local-postgresql-cdc) creates the slot.
+Its Make commands display current table rows directly through SQL.
 
 | Owner | Stable references |
 |---|---|

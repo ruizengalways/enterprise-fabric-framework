@@ -21,6 +21,22 @@ END;
 
 IF DB_ID(N'local_mssql_cdc') IS NULL
     EXEC(N'CREATE DATABASE local_mssql_cdc');
+
+-- On restart, master can accept connections while the fixture database is recovering.
+-- Probe in a nested batch so a transient USE failure can be caught before switching.
+DECLARE @database_deadline datetime2(6) = DATEADD(second, 60, SYSUTCDATETIME());
+WHILE 1 = 1
+BEGIN
+    BEGIN TRY
+        EXEC(N'USE local_mssql_cdc');
+        BREAK;
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() NOT IN (904, 927) OR SYSUTCDATETIME() >= @database_deadline
+            THROW;
+        WAITFOR DELAY '00:00:01';
+    END CATCH;
+END;
 GO
 
 USE local_mssql_cdc;

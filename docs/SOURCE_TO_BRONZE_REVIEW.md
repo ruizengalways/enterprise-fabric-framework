@@ -18,6 +18,22 @@
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
 实现时只更新对应的[规范文档](README.md)，未决契约只记入 [OPEN.md](decisions/OPEN.md)。
 
+## 本地 CDC 命令验收 · 2026-12-14
+
+在隔离 Docker 项目中运行[两种数据源的八个命令](../README.md#inspect-local-customer-changes)。
+空库直接运行 `step`，核对客户 1 更新、客户 3 新增，以及客户 2 的物理删除与软删除。
+两次单步和两次连续变化后，PostgreSQL 逻辑复制槽和 SQL Server CDC 均记录 4 次物理删除。
+发送中断信号后再次检查，两库都停止写入。重复初始化和 `show` 保留了原数据。
+
+首次重启复现 SQL Server 错误 904。增加目标库就绪检查后，连续两轮停止、重启并执行
+`show`，输出与停机前一致。在旧服务 `sql` 执行一次 `step` 后，使用新服务 `mssql` 挂载同一个
+`sql-data` 卷，两张表的输出与改名前一致。再次执行 `step` 成功，控制库初始化与两套配置注册
+通过，共 6 项配置。非集成测试通过 486 项及 4 个子测试。未重跑 Spark 采集集成套件，
+下一步仍为 06.1 平台验收。
+
+控制库初始化服务改名为 `mssql-control-plane-init` 后，对比 Compose 解析结果，确认仅服务名
+及其引用变化。`make -n` 验证控制库和两套开发入口，未重新启动容器。
+
 ## 本地开发目录调整 · 2026-12-14
 
 [本地开发入口](../README.md#local-development-with-docker-compose)统一使用根目录 Makefile。

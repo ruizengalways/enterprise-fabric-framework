@@ -9,7 +9,6 @@ from .postgres_cdc_reader import PostgresCdcReader
 from .sql_server_cdc_reader import SqlServerCdcReader
 from .reader import (
     CapturedBatch,
-    SnapshotSourceReader,
     SourceReadEvidence,
     SourceReadResult,
     SourceReader,
@@ -29,7 +28,6 @@ __all__ = [
     "OpenSkyApiReader",
     "PostgresCdcReader",
     "ReaderResolutionError",
-    "SnapshotSourceReader",
     "SourceReadEvidence",
     "SourceReadResult",
     "SourceReader",

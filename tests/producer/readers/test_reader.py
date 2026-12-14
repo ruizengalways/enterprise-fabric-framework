@@ -14,10 +14,7 @@ from enterprise_fabric_framework.producer.readers.connection_health import (
 from enterprise_fabric_framework.producer.readers.delta_sharing_reader import DeltaSharingReader
 from enterprise_fabric_framework.producer.readers.jdbc_reader import JdbcReader
 from enterprise_fabric_framework.producer.readers.postgres_cdc_reader import PostgresCdcReader
-from enterprise_fabric_framework.producer.readers.reader import (
-    SnapshotSourceReader,
-    SourceReader,
-)
+from enterprise_fabric_framework.producer.readers.reader import SourceReader
 
 
 class _Predicate:
@@ -81,19 +78,6 @@ class _SparkSession:
         self.read = _SparkReader(dataframe)
 
 
-class _SnapshotSource:
-    def __init__(self, dataframe: _DataFrame) -> None:
-        self.dataframe = dataframe
-        self.table_name: str | None = None
-
-    def read(self, table_name: str) -> _DataFrame:
-        self.table_name = table_name
-        return self.dataframe
-
-    def health(self) -> ConnectionHealth:
-        return ConnectionHealth(type(self).__name__, ConnectionHealthStatus.HEALTHY)
-
-
 class SourceReaderTests(unittest.TestCase):
     def test_delta_sharing_reader_declares_modes_and_rejects_cdc_before_spark(self) -> None:
         spark = _SparkSession(_DataFrame())
@@ -153,19 +137,6 @@ class SourceReaderTests(unittest.TestCase):
         self.assertEqual(spark.read.loaded_path, "profile.json#share.schema.customer")
         self.assertEqual(spark.read.option_values, {"versionAsOf": 17})
         self.assertIsNotNone(dataframe.predicate)
-
-    def test_snapshot_reader_reads_the_configured_source(self) -> None:
-        dataframe = _DataFrame()
-        source = _SnapshotSource(dataframe)
-        reader = SnapshotSourceReader(source)
-        args = {"table_name": "crm.customer", "version": "42"}
-        result = reader.read("FULL", **args)
-
-        self.assertIs(result.dataframe, dataframe)
-        self.assertEqual(source.table_name, "crm.customer")
-        self.assertEqual(result.evidence.arguments, args)
-        self.assertIsNone(result.evidence.source_row_count)
-        self.assertEqual(reader.health(), source.health())
 
     def test_jdbc_reader_executes_a_bounded_watermark_read(self) -> None:
         dataframe = _DataFrame()
@@ -257,10 +228,6 @@ class SourceReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "version"):
             reader.validate_read("FULL", table_name="share.schema.bike_trips", versoin=17)
         self.assertIsNone(spark.read.format_name)
-
-    def test_snapshot_reader_rejects_a_watermark_read(self) -> None:
-        with self.assertRaisesRegex(NotImplementedError, "does not support WATERMARK"):
-            SnapshotSourceReader(_SnapshotSource(_DataFrame())).read("WATERMARK", table_name="crm.customer")
 
     def test_postgres_cdc_dispatches_its_own_keyword_arguments(self) -> None:
         dataframe = _DataFrame()

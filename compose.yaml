@@ -111,7 +111,7 @@ services:
   dev:
     build:
       context: .
-      dockerfile: scripts/dev/Spark.Dockerfile
+      dockerfile: dev/Dockerfile
     init: true
     command: ["sleep", "infinity"]
     volumes:

@@ -2,19 +2,19 @@
 
 Every check instantiates a reader and calls its `health()` against the configured source.
 [`run.py`](run.py) runs the checks implemented in [`probe.py`](probe.py). The
-[Bronze verification guide](../../../docs/operations/FABRIC_UAT.md) covers ingestion behavior.
+[Bronze verification guide](../../docs/operations/FABRIC_UAT.md) covers ingestion behavior.
 
 ## Run from the repository root
 
 ```sh
-make -C scripts/dev/source_connections sources                    # List available sources
-make -C scripts/dev/source_connections postgres                   # Check PostgreSQL via JdbcReader
-make -C scripts/dev/source_connections delta-sharing              # Check the Delta Sharing provider
-make -C scripts/dev/source_connections smoke SOURCE=usgs          # Check USGS via UsgsApiReader
-make -C scripts/dev/source_connections smoke SOURCE=api           # Check the public APIs
-make -C scripts/dev/source_connections smoke SOURCE=citi-bike     # Check one source
-make -C scripts/dev/source_connections smoke SOURCE=api-url       # Check your own API
-make -C scripts/dev/source_connections smoke SOURCE=all          # Check public sources and PostgreSQL
+make -C dev/source_connections sources                    # List available sources
+make -C dev/source_connections postgres                   # Check PostgreSQL via JdbcReader
+make -C dev/source_connections delta-sharing              # Check the Delta Sharing provider
+make -C dev/source_connections smoke SOURCE=usgs          # Check USGS via UsgsApiReader
+make -C dev/source_connections smoke SOURCE=api           # Check the public APIs
+make -C dev/source_connections smoke SOURCE=citi-bike     # Check one source
+make -C dev/source_connections smoke SOURCE=api-url       # Check your own API
+make -C dev/source_connections smoke SOURCE=all          # Check public sources and PostgreSQL
 ```
 
 `smoke` defaults to `SOURCE=public`, which includes the public APIs and Delta Sharing. The source
@@ -32,14 +32,14 @@ PostgreSQL check starts Spark, which resolves the PostgreSQL JDBC driver from Ma
 | `usgs` | `UsgsApiReader.health()` checks the public USGS version endpoint without a Spark session. |
 | `api-url` | Set `SOURCE_TEST_API_URL` to the provider's HTTP(S) health URL reachable from the runner. |
 
-The [reader health contract](../../../docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers)
+The [reader health contract](../../docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#managed-batch-readers)
 describes the reader checks. The catalog shows the health endpoints. SSE and WebSocket checks
 close the connection after the handshake. For host Python, install `.[event-readers]` to use
 `WikimediaSseReader` or `CoinbaseWebSocketReader`.
 
 ```sh
-make -C scripts/dev/source_connections stop
-make -C scripts/dev/source_connections reset-postgres
+make -C dev/source_connections stop
+make -C dev/source_connections reset-postgres
 ```
 
 `stop` keeps the bundled database volume and saved reports. `reset-postgres` removes the bundled

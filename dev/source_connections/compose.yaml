@@ -4,8 +4,8 @@ services:
   runner:
     image: efb-source-tests:local
     build:
-      context: ../../..
-      dockerfile: scripts/dev/Spark.Dockerfile
+      context: ../..
+      dockerfile: dev/Dockerfile
     init: true
     user: "${SOURCE_TEST_UID:-1000}:${SOURCE_TEST_GID:-1000}"
     entrypoint: ["python", "/suite/run.py"]
@@ -21,7 +21,7 @@ services:
       SOURCE_TEST_API_URL: ${SOURCE_TEST_API_URL:-}
     volumes:
       - .:/suite:ro
-      - ../../../src:/repo-src:ro
+      - ../../src:/repo-src:ro
       - ./runs:/evidence
 
   postgres:

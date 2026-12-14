@@ -18,6 +18,20 @@
 文中的新方法名和伪代码是建议。已支持的范围以[使用模型](USAGE_MODEL.md)为准，
 实现时只更新对应的[规范文档](README.md)，未决契约只记入 [OPEN.md](decisions/OPEN.md)。
 
+## 本地开发目录调整 · 2026-12-14
+
+[本地开发入口](../README.md#local-development-with-docker-compose)统一使用根目录 Makefile。
+对比迁移前后两套 Compose 解析结果，除目录路径外配置一致。以 `make -n` 核对默认启动、
+控制库、两种 CDC 读取和独立连接测试命令，实际执行 `make -C dev/source_connections sources`
+得到相同的数据源列表。非集成测试结果同下。未重建镜像或启动数据库，下一步仍为 06.1。
+
+## 03 · 清理独立快照适配器 · 2026-12-14 · 基线 `dd7842f`
+
+删除[独立快照适配器](architecture/SOURCE_TO_BRONZE_PIPELINE.md#standalone-source-tools)、专用协议和对应测试。
+[JDBC 与 Delta Sharing 全量读取](../tests/producer/readers/test_capture_composition.py)通过。
+非集成套件通过 485 项和 4 个子测试，缺少可选依赖 `delta_sharing`，跳过 1 项连接健康检查。
+Ruff、两个修改模块的 mypy 和 Git 差异检查通过。未重跑数据库集成，下一步仍为 06.1 平台验收。
+
 ## 03 · JSON 版本复审 · 2026-12-14 · 基线 `39215f7`
 
 核对 [JSON 校验与重放](architecture/SOURCE_TO_BRONZE_CONTROL_PLANE.md#json-contract-versions)、
@@ -276,8 +290,8 @@ Docker 已实测，Fabric 和 Databricks 待平台验证。上面的 JSON 用于
 
 **本地 Docker**　[Compose 挂载定义](../compose.yaml#L5)和 [dev 服务](../compose.yaml#L118)
 已将 `spark-data` 命名卷挂到 `/home/developer/spark-data`。将 `_staging/` 与
-[Spark warehouse](../scripts/dev/Spark.Dockerfile#L35) 并列，默认无需新增挂载。
-容器的[工作目录](../scripts/dev/Spark.Dockerfile#L21)是映射到宿主机仓库的 `/workspace`。
+[Spark warehouse](../dev/Dockerfile#L35) 并列，默认无需新增挂载。
+容器的[工作目录](../dev/Dockerfile#L21)是映射到宿主机仓库的 `/workspace`。
 直接照搬 Fabric 的相对路径可能把数据写进仓库下的 `Files/`。
 
 需要在宿主机直接查看文件时，可参照 [.env.docker.example](../.env.docker.example#L6)

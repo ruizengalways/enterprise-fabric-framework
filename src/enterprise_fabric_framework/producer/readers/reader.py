@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from inspect import signature
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar
 
 from enterprise_fabric_framework.producer.contracts import CursorPosition, ReadPlan, SourceReadConfig
 from enterprise_fabric_framework.schema import FrozenSchemaPolicy
@@ -23,11 +23,6 @@ class SourceReaderError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
-
-
-class SourceReadable(Protocol):
-    def read(self, table_name: str) -> DataFrame:
-        """Read all rows from one configured physical source object."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,32 +124,7 @@ def validate_watermark_parameters(
         raise ValueError("WATERMARK requires both lower_bound and upper_bound")
 
 
-class SnapshotSourceReader(SourceReader):
-    """Read complete snapshots through a source's table-name interface."""
-
-    supported_capture_modes = {"full": "read_full"}
-
-    def __init__(self, source: SourceReadable) -> None:
-        self._source = source
-
-    def health(self) -> ConnectionHealth:
-        probe = getattr(self._source, "health", None)
-        return probe() if callable(probe) else super().health()
-
-    def read_full(self, table_name: str, *, version: str | int | None = None) -> DataFrame:
-        self._validate_read_full(table_name, version=version)
-        return self.snapshot(table_name)
-
-    def snapshot(self, table_name: str) -> DataFrame:
-        return self._source.read(table_name)
-
-    def _validate_read_full(self, table_name: str, *, version: str | int | None = None) -> None:
-        if not isinstance(table_name, str) or not table_name.strip():
-            raise ValueError("table_name must not be empty")
-
-
 __all__ = [
-    "SnapshotSourceReader",
     "SourceReadEvidence",
     "SourceReadResult",
     "SourceReader",

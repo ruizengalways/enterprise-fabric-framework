@@ -13,4 +13,4 @@ postgres-cdc-changes: postgres-cdc
 # Display a bounded batch from the PostgreSQL slot in Spark.
 postgres-cdc-read: START_DEV := $(COMPOSE) up --build --wait dev
 postgres-cdc-read: dev-local-postgres
-	$(COMPOSE) exec -T dev python scripts/dev/postgres_cdc/read.py
+	$(COMPOSE) exec -T dev python dev/postgres_cdc/read.py

@@ -21,7 +21,7 @@ mssql-cdc-changes: mssql-cdc
 
 # Inspect retained native CDC and current-row watermark results through Spark.
 mssql-cdc-read: dev-local-mssql
-	$(COMPOSE) exec -T dev python scripts/dev/mssql_cdc/read.py
+	$(COMPOSE) exec -T dev python dev/mssql_cdc/read.py
 
 # Managed MSSQL CDC ingestion uses the development launcher.
 mssql-cdc-ingest: dev-local-mssql

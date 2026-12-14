@@ -57,8 +57,13 @@ tables and the optional local PostgreSQL data. `reset` and `purge` permanently d
 volumes. Host directories set up as bind mounts retain their files. Docker manages shared base
 images and its build cache separately.
 
-For an existing host Spark environment, see the [SQL Server Makefile](scripts/dev/Makefile) and
-[launcher settings](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#launcher-settings).
+If Spark already runs on your host, use `make control-db` from the repository root and follow
+the [launcher settings](docs/architecture/SOURCE_TO_BRONZE_PIPELINE.md#launcher-settings).
+Compose uses its own SQL volume and credentials. It leaves the previous standalone
+`enterprise-fabric-sql-dev` volume untouched. If the old container still uses port 1433,
+stop it or set `FABRIC_CONTROL_SQL_PORT` to a free port before starting Compose.
+
+For independent reader health checks, see the [source connection tools](dev/source_connections/README.md).
 
 ### Local control database
 
@@ -110,7 +115,7 @@ Run `make mssql-cdc-ingest` to ingest the local CDC and watermark fixtures throu
 managed launcher. Native CDC capture is asynchronous. The inspection command displays retained CDC images and inferred watermark change
 types in Spark. Its default
 JDBC interval runs from 2000-01-01 UTC to the start of the read. To try a narrower interval, run
-`docker compose exec dev python scripts/dev/mssql_cdc/read.py --since 2026-01-01T00:00:00Z`,
+`docker compose exec dev python dev/mssql_cdc/read.py --since 2026-01-01T00:00:00Z`,
 substituting the UTC timestamp from which to read.
 
 ### Local PostgreSQL CDC

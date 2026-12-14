@@ -105,7 +105,7 @@ evidence and is only an operator view. SQL continues to verify the full group pa
 | `EFB_ENV_FILE` | Optional dotenv file path, default `.env` in the working directory when present |
 
 Spark's launch environment sets the master and supplies the JARs. The
-[development image](../../scripts/dev/Spark.Dockerfile) passes `--master local[2]` and the bundled
+[development image](../../dev/Dockerfile) passes `--master local[2]` and the bundled
 JDBC and Delta JARs through `PYSPARK_SUBMIT_ARGS`. In Fabric, use the runtime and attached Environment
 to supply dependencies. For other local deployments, configure `spark.master` and add any required
 JARs with `--jars` or Maven dependencies with `--packages` at Spark startup.
@@ -560,6 +560,10 @@ resolver = SourceReaderResolver({
 
 ### Standalone source tools
 
+The standalone `SnapshotSourceReader` adapter has been removed. For a source that already
+provides `read(table_name)`, call it directly. For managed snapshots, use the
+[batch reader interface](#managed-batch-readers).
+
 The managed mode change applies to pipeline metadata. Standalone methods such as `read("CDC", ...)`
 are development tools and do not define additional managed modes.
 
@@ -581,7 +585,7 @@ Spark. Delta Sharing uses the provider's metadata
 API with the configured bearer-token profile. `ApiClient` supplies reusable HTTP requests and
 authentication. A source-specific API integration implements `SourceReader` in deployment code
 and can use the client for its provider's health endpoint and requests. See the
-[manual source connection checks](../../scripts/dev/source_connections/README.md) for how to run reader health checks.
+[manual source connection checks](../../dev/source_connections/README.md) for how to run reader health checks.
 
 The USGS reader also expands its GeoJSON features into event rows in Spark. The other public API
 readers currently provide a connection check through their respective protocols.
